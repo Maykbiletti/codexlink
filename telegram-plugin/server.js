@@ -2,7 +2,22 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { bindCurrentThread, bridgeStatus, consumeTeamRelayOnce, injectNext, listQueue, pollOnce, relayRepliesOnce, reply, tailActivity } from "./lib/bridge.js";
+import {
+  bindCurrentThread,
+  bridgeStatus,
+  consumeTeamRelayOnce,
+  editMessage,
+  injectNext,
+  listQueue,
+  pollOnce,
+  relayRepliesOnce,
+  reply,
+  sendFile,
+  sendOwnerDm,
+  setOwnerDmConsent,
+  tailActivity,
+  telegramMenuSummary
+} from "./lib/bridge.js";
 import { loadConfig } from "./lib/env.js";
 import { ensureStateLayout } from "./lib/paths.js";
 import { ensureBackgroundSidecars } from "./lib/sidecars.js";
@@ -24,7 +39,7 @@ function textResult(value) {
 const server = new Server(
   {
     name: "codexlink-telegram",
-    version: "0.1.0"
+    version: "0.2.0"
   },
   {
     capabilities: {
@@ -85,10 +100,77 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           chat_id: { type: "string", description: "Optional chat id override. Defaults to the latest inbound chat." },
           reply_to_message_id: { type: "string", description: "Optional Telegram message id to reply under." },
           telegram_thread_id: { type: "string", description: "Optional Telegram topic/thread id for forum-style group topics." },
+          plain_text: { type: "boolean", description: "Optional clean plain-text formatting stripping raw Markdown and local file paths." },
           allow_private_to_group: { type: "boolean", description: "First confirmation for sending a private-DM-context reply into another chat." },
           confirm_group_broadcast: { type: "boolean", description: "Second confirmation that the user explicitly requested a group broadcast from private context." }
         },
         required: ["text"]
+      }
+    },
+    {
+      name: "bridge_send_file",
+      description: "Send an explicitly chosen local file or photo over Telegram with size/symlink validation, confirmed receipt, and zero blind retry.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          file_path: { type: "string", description: "Explicit path to a local regular file (no symlinks)." },
+          caption: { type: "string", description: "Optional caption (max 1024 characters; never silently truncated)." },
+          kind: { type: "string", enum: ["document", "photo", "auto"], description: "Upload mode: document (default, lossless), photo (<=10 MB), or auto." },
+          chat_id: { type: "string", description: "Optional target chat id override. Defaults to latest inbound chat." },
+          reply_to_message_id: { type: "string", description: "Optional Telegram message id to reply under." },
+          telegram_thread_id: { type: "string", description: "Optional Telegram forum topic/thread id." },
+          plain_text: { type: "boolean", description: "Optional clean plain-text formatting for caption." },
+          allow_sending_without_reply: { type: "boolean", description: "If false (default), fails cleanly when reply target was deleted." },
+          allow_private_to_group: { type: "boolean", description: "First confirmation for sending from private-DM context into another chat." },
+          confirm_group_broadcast: { type: "boolean", description: "Second confirmation that a group send from private context was explicitly requested." }
+        },
+        required: ["file_path"]
+      }
+    },
+    {
+      name: "bridge_edit_message",
+      description: "Edit a previously sent bot Telegram message in place (enforces allowlist and private-DM-to-group guard).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          message_id: { type: "string", description: "Numeric Telegram message id to edit." },
+          text: { type: "string", description: "Updated message text (max 4096 characters)." },
+          chat_id: { type: "string", description: "Optional target chat id override." },
+          plain_text: { type: "boolean", description: "Optional clean plain-text formatting." },
+          allow_private_to_group: { type: "boolean", description: "First confirmation when editing a group message from private-DM context." },
+          confirm_group_broadcast: { type: "boolean", description: "Second confirmation when editing a group message from private-DM context." },
+          origin_chat_id: { type: "string", description: "Optional explicit originating conversation chat id." },
+          origin_message_id: { type: "string", description: "Optional explicit originating inbound message id." }
+        },
+        required: ["message_id", "text"]
+      }
+    },
+    {
+      name: "bridge_send_owner_dm",
+      description: "Send a proactive plain-text status DM to the configured owner chat (requires explicit DSGVO Art. 7 owner-DM opt-in bound to a verified owner event and allowlisted private BLUN_TELEGRAM_OWNER_CHAT_ID).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          text: { type: "string", description: "Short plain-text status update for the owner." },
+          reply_to_message_id: { type: "string", description: "Optional owner DM message id to reply under." },
+          plain_text: { type: "boolean", description: "Defaults to true so owner DMs have zero raw Markdown artifacts." }
+        },
+        required: ["text"]
+      }
+    },
+    {
+      name: "bridge_telegram_menu",
+      description: "Power the interactive /telegram menu: redacted status, allowlist view, delivery receipts, and instant DSGVO Art. 7(3) owner-DM revocation (opt-in cannot be self-granted by agent tool calls).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["status", "allowlist", "recent_receipts", "owner_dm_off"],
+            description: "Menu action to execute (agent tools may inspect or revoke owner DMs, never self-enable them)."
+          },
+          limit: { type: "number", description: "Optional receipt limit (default 5, max 50)." }
+        }
       }
     },
     {
@@ -133,10 +215,67 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           chatId: args.chat_id || "",
           replyToMessageId: args.reply_to_message_id || "",
           telegramThreadId: args.telegram_thread_id || "",
+          plainText: args.plain_text === true,
           allowPrivateToGroup: args.allow_private_to_group === true,
           confirmGroupBroadcast: args.confirm_group_broadcast === true
         })
       );
+    case "bridge_send_file":
+      return textResult(
+        await sendFile(String(args.file_path || ""), {
+          caption: String(args.caption || ""),
+          kind: String(args.kind || "document"),
+          chatId: args.chat_id || undefined,
+          replyToMessageId: args.reply_to_message_id || undefined,
+          telegramThreadId: args.telegram_thread_id || undefined,
+          plainText: args.plain_text === true,
+          allowSendingWithoutReply: args.allow_sending_without_reply === true,
+          allowPrivateToGroup: args.allow_private_to_group === true,
+          confirmGroupBroadcast: args.confirm_group_broadcast === true
+        })
+      );
+    case "bridge_edit_message":
+      return textResult(
+        await editMessage(String(args.message_id || ""), String(args.text || ""), {
+          chatId: args.chat_id || "",
+          plainText: args.plain_text === true,
+          allowPrivateToGroup: args.allow_private_to_group === true,
+          confirmGroupBroadcast: args.confirm_group_broadcast === true,
+          originChatId: args.origin_chat_id || "",
+          originMessageId: args.origin_message_id || ""
+        })
+      );
+    case "bridge_send_owner_dm":
+      return textResult(
+        await sendOwnerDm(String(args.text || ""), {
+          replyToMessageId: args.reply_to_message_id || "",
+          plainText: args.plain_text !== false
+        })
+      );
+    case "bridge_telegram_menu": {
+      const action = String(args.action || "status").trim().toLowerCase();
+      if (action === "owner_dm_on") {
+        const err = new Error("Agent MCP tools cannot self-enable proactive owner DMs; opt-in requires a verified owner DM event or local operator CLI (blun-codex telegram owner-dm on).");
+        err.code = "OWNER_DM_AGENT_OPT_IN_FORBIDDEN";
+        throw err;
+      }
+      if (action === "owner_dm_off") {
+        return textResult({ ok: true, ownerDmOptIn: setOwnerDmConsent(false, { source: "mcp_menu_revoke" }) });
+      }
+      const summary = telegramMenuSummary({ receiptLimit: Number(args.limit || 5) });
+      if (action === "allowlist") {
+        return textResult({
+          ok: true,
+          allowedChatIds: summary.allowedChatIds,
+          groupDeliveryMode: summary.groupDeliveryMode,
+          note: "Allowlist changes require local operator action via blun-codex telegram-setup."
+        });
+      }
+      if (action === "recent_receipts") {
+        return textResult({ ok: true, recentReceipts: summary.recentReceipts });
+      }
+      return textResult(summary);
+    }
     case "bridge_relay_once":
       return textResult(await relayRepliesOnce());
     case "bridge_team_relay_once":

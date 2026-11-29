@@ -100,6 +100,15 @@ export function defaultState() {
     lastPollAt: null,
     lastInjectAt: null,
     lastAutoDispatchAt: null,
-    lastQueueNoticeAt: null
+    lastQueueNoticeAt: null,
+    ownerDmOptIn: {
+      enabled: false,
+      revision: 0,
+      updatedAt: null,
+      revokedAt: null,
+      source: null,
+      verifiedEvent: null,
+      consumedEventIds: []
+    }
   };
 }

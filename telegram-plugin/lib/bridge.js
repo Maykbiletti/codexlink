@@ -1,12 +1,15 @@
+import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { getActiveTurnIdOverWs, listLoadedThreadsOverWs, readThreadOverWs } from "./app-server-client.js";
 import { loadConfig } from "./env.js";
 import { injectIntoThread, isAddressOnlyPing } from "./codex.js";
-import { downloadFileBuffer, getFileInfo, getUpdates, sendChatAction, sendMessage } from "./telegram.js";
+import { downloadFileBuffer, editMessageText, getFileInfo, getUpdates, sendChatAction, sendDocument, sendMessage, sendPhoto } from "./telegram.js";
+import { formatPlainTelegramText, sha256Hex, TELEGRAM_MAX_CAPTION_CHARS, validateLocalFileForSend } from "./attachments.js";
 import { appendJsonl, appendLog, defaultState, loadJson, nowIso, readTail, saveJson } from "./storage.js";
 import { buildTeamRelayEventId, publishTeamRelayEvent, readTeamRelayDelta, rememberTeamRelayIds, saveTeamRelayCursor, teamRelayStatus } from "./team-relay.js";
 import { captureTelegramLive, logMnemoOutboundReceipt } from "./mnemo-policy.js";
+import { inspectCleanTuiHookStatus } from "./prompt-handoff.js";
 
 function loadState(config) {
   const state = loadJson(config.paths.stateFile, defaultState());
@@ -116,9 +119,15 @@ function scheduleMnemoOutboundReceipt(config, outbound, contextEntry) {
       await deliverMnemoOutboundReceipt(config, outbound, contextEntry, "async", 5000);
       scheduleMnemoOutboundRetryDrain(config);
     } catch (error) {
-      appendLog(config.paths.activityFile, `MNEMO_OUTBOUND_RECEIPT_ERROR chat=${outbound.chatId} message=${outbound.messageId}: ${compactError(error)}`);
-      enqueueMnemoOutboundRetry(config, outbound, contextEntry, error);
-      scheduleMnemoOutboundRetryDrain(config);
+      try {
+        if (existsSync(config.paths.root)) {
+          appendLog(config.paths.activityFile, `MNEMO_OUTBOUND_RECEIPT_ERROR chat=${outbound.chatId} message=${outbound.messageId}: ${compactError(error)}`);
+          enqueueMnemoOutboundRetry(config, outbound, contextEntry, error);
+          scheduleMnemoOutboundRetryDrain(config);
+        }
+      } catch {
+        // Ignore teardown races if the state directory was removed.
+      }
     }
   }, 0);
   if (typeof timer.unref === "function") {
@@ -1718,7 +1727,81 @@ function markMatchingDeliveryStateInPlace(state, source, updates) {
   return changed;
 }
 
-function mergeStateSnapshots(currentState, incomingState) {
+const MAX_CONSUMED_CONSENT_EVENTS = 200;
+const DEFAULT_OWNER_DM_CONSENT_MAX_AGE_MS = 15 * 60 * 1000;
+const LOCAL_CONSENT_CHALLENGE_TTL_MS = 120 * 1000;
+const EXPLICIT_OWNER_DM_ON_RE = /^(?:\/?owner[-_\s]?dm\s+on|\/?status[-_\s]?dm\s+(?:an|ein|on))$/i;
+const pendingLocalConsentChallenges = new Map();
+
+function normalizeConsumedEventIds(list) {
+  if (!Array.isArray(list)) {
+    return [];
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const key = String(item || "").trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out.slice(-MAX_CONSUMED_CONSENT_EVENTS);
+}
+
+function normalizeOwnerDmOptIn(raw) {
+  if (!raw || typeof raw !== "object") {
+    return {
+      enabled: false,
+      revision: 0,
+      updatedAt: null,
+      revokedAt: null,
+      source: null,
+      verifiedEvent: null,
+      consumedEventIds: []
+    };
+  }
+  const revision = Number.isSafeInteger(Number(raw.revision)) && Number(raw.revision) >= 0
+    ? Number(raw.revision)
+    : (raw.updatedAt ? 1 : 0);
+  return {
+    enabled: raw.enabled === true,
+    revision,
+    updatedAt: raw.updatedAt || null,
+    revokedAt: raw.revokedAt || null,
+    source: raw.source || null,
+    verifiedEvent: raw.verifiedEvent && typeof raw.verifiedEvent === "object" ? { ...raw.verifiedEvent } : null,
+    consumedEventIds: normalizeConsumedEventIds(raw.consumedEventIds)
+  };
+}
+
+export function mergeOwnerDmOptIn(currentRaw, incomingRaw) {
+  const current = normalizeOwnerDmOptIn(currentRaw);
+  const incoming = normalizeOwnerDmOptIn(incomingRaw);
+  const consumedEventIds = normalizeConsumedEventIds([
+    ...current.consumedEventIds,
+    ...incoming.consumedEventIds
+  ]);
+
+  let winner;
+  if (incoming.revision > current.revision) {
+    winner = incoming;
+  } else if (current.revision > incoming.revision) {
+    winner = current;
+  } else if (current.enabled !== incoming.enabled) {
+    // Equal revision race: fail-closed revocation (enabled: false) ALWAYS wins over timestamp.
+    winner = current.enabled === false ? current : incoming;
+  } else {
+    const curMs = current.updatedAt ? Date.parse(current.updatedAt) : -1;
+    const incMs = incoming.updatedAt ? Date.parse(incoming.updatedAt) : -1;
+    winner = Number.isFinite(incMs) && Number.isFinite(curMs) && incMs > curMs ? incoming : current;
+  }
+  return {
+    ...winner,
+    consumedEventIds
+  };
+}
+
+export function mergeStateSnapshots(currentState, incomingState) {
   const merged = {
     ...currentState,
     ...incomingState
@@ -1744,6 +1827,7 @@ function mergeStateSnapshots(currentState, incomingState) {
   merged.lastPollAt = pickIsoLater(currentState.lastPollAt, incomingState.lastPollAt);
   merged.lastInjectAt = pickIsoLater(currentState.lastInjectAt, incomingState.lastInjectAt);
   merged.currentThreadId = incomingState.currentThreadId || currentState.currentThreadId || "";
+  merged.ownerDmOptIn = mergeOwnerDmOptIn(currentState.ownerDmOptIn, incomingState.ownerDmOptIn);
   return merged;
 }
 
@@ -1833,6 +1917,45 @@ function pickTelegramAttachment(message) {
     };
   }
 
+  const voice = message?.voice;
+  if (voice?.file_id) {
+    return {
+      kind: "voice",
+      fileId: String(voice.file_id),
+      fileUniqueId: String(voice.file_unique_id || ""),
+      originalName: `telegram-voice-${messageId}.ogg`,
+      mimeType: String(voice.mime_type || "audio/ogg"),
+      sizeBytes: Number(voice.file_size || 0),
+      isImage: false
+    };
+  }
+
+  const audio = message?.audio;
+  if (audio?.file_id) {
+    return {
+      kind: "audio",
+      fileId: String(audio.file_id),
+      fileUniqueId: String(audio.file_unique_id || ""),
+      originalName: String(audio.file_name || `telegram-audio-${messageId}.mp3`),
+      mimeType: String(audio.mime_type || "audio/mpeg"),
+      sizeBytes: Number(audio.file_size || 0),
+      isImage: false
+    };
+  }
+
+  const sticker = message?.sticker;
+  if (sticker?.file_id && !sticker.is_animated && !sticker.is_video) {
+    return {
+      kind: "sticker",
+      fileId: String(sticker.file_id),
+      fileUniqueId: String(sticker.file_unique_id || ""),
+      originalName: `telegram-sticker-${messageId}.webp`,
+      mimeType: "image/webp",
+      sizeBytes: Number(sticker.file_size || 0),
+      isImage: true
+    };
+  }
+
   return null;
 }
 
@@ -1855,7 +1978,7 @@ async function stageTelegramAttachment(config, inbound) {
       throw new Error(`file too large (${Math.round(fileSize / 1024 / 1024)} MB, max ${Math.round(maxBytes / 1024 / 1024)} MB)`);
     }
 
-    const buffer = await downloadFileBuffer(config, file.file_path);
+    const buffer = await downloadFileBuffer(config, file.file_path, { maxBytes });
     if (buffer.byteLength > maxBytes) {
       throw new Error(`file too large (${Math.round(buffer.byteLength / 1024 / 1024)} MB, max ${Math.round(maxBytes / 1024 / 1024)} MB)`);
     }
@@ -1876,6 +1999,7 @@ async function stageTelegramAttachment(config, inbound) {
       originalName,
       safeName,
       sizeBytes: buffer.byteLength,
+      sha256: sha256Hex(buffer),
       telegramFilePath: file.file_path,
       localPath,
       isImage: Boolean(attachment.isImage || isImageMimeOrName(attachment.mimeType, safeName))
@@ -1913,6 +2037,10 @@ function normalizeInbound(message, updateType = "message") {
     userId: sender.id ? String(sender.id) : "",
     text,
     attachment: pickTelegramAttachment(message),
+    telegramDate: Number.isFinite(Number(message.date)) && Number(message.date) > 0 ? Number(message.date) : null,
+    telegramDateIso: Number.isFinite(Number(message.date)) && Number(message.date) > 0
+      ? new Date(Number(message.date) * 1000).toISOString()
+      : null,
     ts: nowIso(),
     intent: "message",
     relevance: "ambient",
@@ -3056,6 +3184,7 @@ export function bridgeStatus() {
     lastPollAt: state.lastPollAt,
     lastInjectAt: state.lastInjectAt,
     teamRelay: teamRelayStatus(config),
+    cleanTuiHook: inspectCleanTuiHookStatus(config),
     stateDir: config.paths.root,
     note: "Telegram first lands in queue. Use BLUN_TELEGRAM_GROUP_DELIVERY=observe for team-wide group visibility without automatic Telegram replies, all for eager group delivery, mentions for strict routing."
   };
@@ -3063,7 +3192,9 @@ export function bridgeStatus() {
 
 async function sendOutboundChunks(config, state, options) {
   const chatId = String(options.chatId || "").trim();
-  const text = String(options.text || "").trim();
+  const rawText = String(options.text || "").trim();
+  const usePlainText = options.plainText === true || (options.plainText !== false && config.plainTextMode === true);
+  const text = usePlainText ? formatPlainTelegramText(rawText) : rawText;
   const replyToMessageId = String(options.replyToMessageId || "").trim();
   const telegramThreadId = normalizeTelegramThreadId(options.telegramThreadId);
   const source = String(options.source || "manual").trim();
@@ -4342,11 +4473,612 @@ export async function reply(text, options = {}) {
     replyToMessageId,
     telegramThreadId,
     source: "manual",
+    plainText: options.plainText,
     allowPrivateToGroup: options.allowPrivateToGroup,
     confirmGroupBroadcast: options.confirmGroupBroadcast
   });
   saveStateForConfig(config, state);
   return result;
+}
+
+function findMatchingContextEntry(state, chatId, replyToMessageId, telegramThreadId) {
+  return [
+    ...(state.queue || []),
+    ...(state.pendingReplies || [])
+  ].find((entry) => {
+    if (String(entry.chatId || "").trim() !== chatId) {
+      return false;
+    }
+    if (replyToMessageId && String(entry.messageId || entry.replyToMessageId || "").trim() === replyToMessageId) {
+      return true;
+    }
+    if (telegramThreadId && String(entry.telegramThreadId || "").trim() === telegramThreadId) {
+      return true;
+    }
+    return false;
+  }) || null;
+}
+
+export async function sendFile(filePath, options = {}) {
+  const config = loadConfig();
+  const state = loadState(config);
+  const lastInbound = state.lastInbound;
+  const chatId = String(options.chatId || lastInbound?.chatId || config.allowedChatId || "").trim();
+  const replyToMessageId = String(options.replyToMessageId ?? (options.chatId ? "" : (lastInbound?.messageId || ""))).trim();
+  const telegramThreadId = normalizeTelegramThreadId(options.telegramThreadId ?? (options.chatId ? "" : (lastInbound?.telegramThreadId || "")));
+  if (!chatId) {
+    throw new Error("No chat id available for Telegram file upload.");
+  }
+  if (config.allowedChatIds.length > 0 && !config.allowedChatIds.includes(chatId)) {
+    const err = new Error(`Refusing to send file to non-allowlisted Telegram chat ${chatId}.`);
+    err.code = "FILE_SEND_TARGET_CHAT_NOT_ALLOWED";
+    throw err;
+  }
+
+  const contextEntry = findMatchingContextEntry(state, chatId, replyToMessageId, telegramThreadId);
+  assertNoPrivateDmGroupLeak(config, state, { ...options, chatId, replyToMessageId, telegramThreadId }, contextEntry);
+
+  const prepared = validateLocalFileForSend(filePath, {
+    kind: options.kind || "document",
+    maxBytes: options.maxBytes || config.attachmentMaxBytes,
+    fileName: options.fileName,
+    mimeType: options.mimeType,
+    allowedRoots: Array.isArray(options.allowedRoots) && options.allowedRoots.length > 0
+      ? options.allowedRoots
+      : config.allowedSendRoots,
+    workingDir: options.workingDir || process.cwd(),
+    exchangeDir: options.exchangeDir || config.exchangeDir || config.paths.attachmentsDir,
+    stateDirs: [config.paths.root, config.paths.legacyRoot],
+    stateInboundDirs: [config.paths.attachmentsDir, join(config.paths.root, "inbox")]
+  });
+
+  const rawCaption = String(options.caption || "").trim();
+  const usePlainText = options.plainText === true || (options.plainText !== false && config.plainTextMode === true);
+  const caption = rawCaption && usePlainText ? formatPlainTelegramText(rawCaption) : rawCaption;
+  if (caption.length > TELEGRAM_MAX_CAPTION_CHARS) {
+    throw new Error(`Telegram caption exceeds ${TELEGRAM_MAX_CAPTION_CHARS} characters (${caption.length}); refusing silent truncation.`);
+  }
+
+  let result;
+  try {
+    const sender = prepared.kind === "photo" ? sendPhoto : sendDocument;
+    result = await sender(config, {
+      chatId,
+      fileBuffer: prepared.fileBuffer,
+      fileName: prepared.fileName,
+      mimeType: prepared.mimeType,
+      caption,
+      replyToMessageId,
+      telegramThreadId,
+      allowSendingWithoutReply: options.allowSendingWithoutReply === true
+    });
+  } catch (error) {
+    const status = error?.uncertain ? "uncertain_timeout" : "failed";
+    const receipt = {
+      chatId,
+      messageId: null,
+      replyToMessageId: replyToMessageId || "",
+      telegramThreadId: telegramThreadId || null,
+      kind: prepared.kind,
+      status,
+      fileName: prepared.fileName,
+      mimeType: prepared.mimeType,
+      sizeBytes: prepared.sizeBytes,
+      sha256: prepared.sha256,
+      caption,
+      error: String(error?.message || error),
+      ts: nowIso(),
+      source: "manual_file"
+    };
+    appendJsonl(config.paths.outboxFile, receipt);
+    appendLog(
+      config.paths.activityFile,
+      `OUT_FILE_${status.toUpperCase()} chat=${chatId} reply_to=${replyToMessageId || "-"} thread=${telegramThreadId || "-"} file=${prepared.fileName} bytes=${prepared.sizeBytes}: ${String(error?.message || error)}`
+    );
+    throw error;
+  }
+
+  const uploadedPhoto = Array.isArray(result.photo) && result.photo.length > 0
+    ? result.photo[result.photo.length - 1]
+    : null;
+  const uploadedDoc = result.document || null;
+  const telegramFileId = String(uploadedDoc?.file_id || uploadedPhoto?.file_id || "");
+  const telegramFileUniqueId = String(uploadedDoc?.file_unique_id || uploadedPhoto?.file_unique_id || "");
+
+  const outbound = {
+    chatId,
+    messageId: String(result.message_id),
+    replyToMessageId: replyToMessageId || "",
+    telegramThreadId: telegramThreadId || null,
+    kind: prepared.kind,
+    status: "confirmed",
+    fileName: prepared.fileName,
+    mimeType: prepared.mimeType,
+    sizeBytes: prepared.sizeBytes,
+    sha256: prepared.sha256,
+    telegramFileId,
+    telegramFileUniqueId,
+    caption,
+    text: caption || `[${prepared.kind}: ${prepared.fileName}]`,
+    ts: nowIso(),
+    source: "manual_file"
+  };
+
+  state.lastOutbound = outbound;
+  state.lastOutboundUiNotice = {
+    ts: outbound.ts,
+    kind: "outbound",
+    text: `Datei gesendet (${prepared.fileName}, ${prepared.sizeBytes} B)`
+  };
+  appendJsonl(config.paths.outboxFile, outbound);
+  appendLog(
+    config.paths.activityFile,
+    `OUT_FILE chat=${chatId} reply_to=${outbound.replyToMessageId || "-"} thread=${telegramThreadId || "-"} message=${outbound.messageId} kind=${prepared.kind} file=${prepared.fileName} bytes=${prepared.sizeBytes} sha256=${prepared.sha256.slice(0, 12)}`
+  );
+  await publishTeamRelayEvent(config, buildOutboundRelayEvent(config, outbound, contextEntry));
+  scheduleMnemoOutboundReceipt(config, outbound, contextEntry);
+  saveStateForConfig(config, state);
+
+  return {
+    ok: true,
+    status: "confirmed",
+    kind: prepared.kind,
+    chatId,
+    messageId: outbound.messageId,
+    replyToMessageId: outbound.replyToMessageId,
+    telegramThreadId: outbound.telegramThreadId,
+    fileName: prepared.fileName,
+    mimeType: prepared.mimeType,
+    sizeBytes: prepared.sizeBytes,
+    sha256: prepared.sha256,
+    fileId: telegramFileId,
+    fileUniqueId: telegramFileUniqueId,
+    outbound
+  };
+}
+
+function resolveServerSideEditOrigin(state) {
+  // Server-side origin binding ONLY (caller cannot override or spoof away active private context).
+  const activePending = [...(state.pendingReplies || [])].reverse().filter((entry) => isNonTerminalPendingReply(entry));
+  const activePrivatePending = activePending.find((entry) => isPrivateChatType(entry?.chatType));
+  if (activePrivatePending) {
+    return { entry: activePrivatePending, isActivePrivate: true, hasActive: true };
+  }
+  const activeSubmitted = [...(state.queue || [])].reverse().filter((entry) => String(entry?.status || "").toLowerCase() === "submitted");
+  const activePrivateSubmitted = activeSubmitted.find((entry) => isPrivateChatType(entry?.chatType));
+  if (activePrivateSubmitted) {
+    return { entry: activePrivateSubmitted, isActivePrivate: true, hasActive: true };
+  }
+  if (activePending.length > 0) {
+    return { entry: activePending[0], isActivePrivate: false, hasActive: true };
+  }
+  if (activeSubmitted.length > 0) {
+    return { entry: activeSubmitted[0], isActivePrivate: false, hasActive: true };
+  }
+  if (state.lastInbound) {
+    return {
+      entry: state.lastInbound,
+      isActivePrivate: isPrivateChatType(state.lastInbound.chatType),
+      hasActive: false
+    };
+  }
+  return { entry: null, isActivePrivate: false, hasActive: false };
+}
+
+function assertSafeEditOrigin(config, state, chatId, options = {}) {
+  const explicitGroupBroadcast = isExplicitTrue(options.allowPrivateToGroup) && isExplicitTrue(options.confirmGroupBroadcast);
+  const serverOrigin = resolveServerSideEditOrigin(state);
+  const callerOriginChatId = String(options.originChatId || "").trim();
+  const callerOriginMessageId = String(options.originMessageId || "").trim();
+  const isGroupTarget = chatId.startsWith("-");
+
+  // 1. Active or latest server-side private-DM context can NEVER be overridden by caller-supplied origin hints.
+  if (serverOrigin.isActivePrivate && String(serverOrigin.entry?.chatId || "").trim() !== chatId) {
+    assertNoPrivateDmGroupLeak(config, state, { ...options, chatId, source: "manual" }, serverOrigin.entry);
+  }
+
+  // 2. For group edits without explicit double confirmation: require unambiguous, non-contradictory server-side origin matching target group.
+  if (isGroupTarget && config.privateDmGroupGuard && !explicitGroupBroadcast) {
+    const serverChatId = String(serverOrigin.entry?.chatId || "").trim();
+    const serverMsgId = String(serverOrigin.entry?.messageId || "").trim();
+    if (!serverOrigin.entry || !serverChatId) {
+      const err = new Error(`Refusing group edit to ${chatId} without verified server-side originating conversation.`);
+      err.code = "EDIT_ORIGIN_MISSING";
+      throw err;
+    }
+    if (serverChatId !== chatId) {
+      const err = new Error(`Refusing group edit to ${chatId}: active originating conversation belongs to ${serverChatId}.`);
+      err.code = "EDIT_ORIGIN_MISMATCH";
+      throw err;
+    }
+    if (callerOriginChatId && callerOriginChatId !== serverChatId) {
+      const err = new Error(`Refusing group edit: caller originChatId (${callerOriginChatId}) contradicts server-side origin (${serverChatId}).`);
+      err.code = "EDIT_ORIGIN_CONTRADICTION";
+      throw err;
+    }
+    if (callerOriginMessageId && serverMsgId && callerOriginMessageId !== serverMsgId) {
+      const err = new Error(`Refusing group edit: caller originMessageId (${callerOriginMessageId}) contradicts active server-side origin (${serverMsgId}).`);
+      err.code = "EDIT_ORIGIN_CONTRADICTION";
+      throw err;
+    }
+  }
+}
+
+export async function editMessage(messageId, text, options = {}) {
+  const config = loadConfig();
+  const state = loadState(config);
+  const chatId = String(options.chatId || state.lastOutbound?.chatId || state.lastInbound?.chatId || config.allowedChatId || "").trim();
+  if (!chatId) {
+    throw new Error("No chat id available for Telegram edit.");
+  }
+  if (config.allowedChatIds.length > 0 && !config.allowedChatIds.includes(chatId)) {
+    const err = new Error(`Refusing to edit Telegram message in non-allowlisted chat ${chatId}.`);
+    err.code = "EDIT_TARGET_CHAT_NOT_ALLOWED";
+    throw err;
+  }
+  assertSafeEditOrigin(config, state, chatId, options);
+
+  const rawText = String(text || "").trim();
+  const usePlainText = options.plainText === true || (options.plainText !== false && config.plainTextMode === true);
+  const finalText = usePlainText ? formatPlainTelegramText(rawText) : rawText;
+
+  const result = await editMessageText(config, {
+    chatId,
+    messageId,
+    text: finalText
+  });
+
+  const receipt = {
+    chatId,
+    messageId: String(result?.message_id || messageId),
+    kind: "edit",
+    status: "confirmed",
+    text: finalText,
+    ts: nowIso(),
+    source: "manual_edit"
+  };
+  appendJsonl(config.paths.outboxFile, receipt);
+  appendLog(config.paths.activityFile, `OUT_EDIT chat=${chatId} message=${receipt.messageId}: ${finalText.replace(/\s+/g, " ").slice(0, 160)}`);
+  return {
+    ok: true,
+    status: "confirmed",
+    chatId,
+    messageId: receipt.messageId,
+    text: finalText
+  };
+}
+
+export function createLocalOperatorConsentChallenge(nowMs = Date.now()) {
+  for (const [id, entry] of pendingLocalConsentChallenges.entries()) {
+    if (entry.expiresAtMs <= nowMs) {
+      pendingLocalConsentChallenges.delete(id);
+    }
+  }
+  const challengeId = randomBytes(12).toString("hex");
+  const code = `BLUN-${randomBytes(3).toString("hex").toUpperCase()}`;
+  const expiresAtMs = nowMs + LOCAL_CONSENT_CHALLENGE_TTL_MS;
+  pendingLocalConsentChallenges.set(challengeId, { code, expiresAtMs });
+  return { challengeId, code, expiresAtMs };
+}
+
+function verifyOwnerConsentEvent(config, currentOptIn, options = {}, nowMs = Date.now()) {
+  const verification = options.verification && typeof options.verification === "object"
+    ? options.verification
+    : null;
+  if (!verification) {
+    const err = new Error("Enabling proactive owner DMs requires a verified owner event (fresh explicit verified_owner_dm or interactive local_operator_cli challenge).");
+    err.code = "OWNER_DM_VERIFIED_EVENT_REQUIRED";
+    throw err;
+  }
+
+  const kind = String(verification.kind || "").trim();
+  if (kind === "local_operator_cli") {
+    const challengeId = String(verification.challengeId || "").trim();
+    const responseCode = String(verification.responseCode || "").trim().toUpperCase();
+    const record = challengeId ? pendingLocalConsentChallenges.get(challengeId) : null;
+    if (challengeId) {
+      pendingLocalConsentChallenges.delete(challengeId);
+    }
+    if (!record || record.expiresAtMs <= nowMs || !responseCode || responseCode !== record.code) {
+      const err = new Error("Interactive local operator challenge verification failed or expired; bare boolean flags are not accepted.");
+      err.code = "OWNER_DM_LOCAL_CHALLENGE_FAILED";
+      throw err;
+    }
+    return {
+      kind: "local_operator_cli",
+      source: "local_operator_cli",
+      consumedKey: null,
+      verifiedEvent: {
+        kind: "local_operator_cli",
+        challengeId,
+        confirmedAt: new Date(nowMs).toISOString()
+      }
+    };
+  }
+
+  if (kind === "verified_owner_dm") {
+    const ownerChatId = String(config.ownerChatId || "").trim();
+    if (!ownerChatId || ownerChatId.startsWith("-")) {
+      const err = new Error("A private BLUN_TELEGRAM_OWNER_CHAT_ID must be configured to verify an owner DM consent event.");
+      err.code = "OWNER_CHAT_ID_MISSING";
+      throw err;
+    }
+    if (config.allowedChatIds.length > 0 && !config.allowedChatIds.includes(ownerChatId)) {
+      const err = new Error(`Owner chat id ${ownerChatId} is not allowlisted.`);
+      err.code = "OWNER_CHAT_ID_NOT_ALLOWED";
+      throw err;
+    }
+    const targetMessageId = String(verification.messageId || "").trim();
+    if (!/^\d+$/.test(targetMessageId)) {
+      const err = new Error("A numeric inbound owner DM messageId is required for verified_owner_dm consent.");
+      err.code = "OWNER_DM_VERIFIED_EVENT_REQUIRED";
+      throw err;
+    }
+    const consumedKey = `${ownerChatId}:${targetMessageId}`;
+    if (currentOptIn.consumedEventIds.includes(consumedKey)) {
+      const err = new Error(`Owner DM consent event ${consumedKey} has already been consumed and cannot be replayed.`);
+      err.code = "OWNER_DM_EVENT_ALREADY_CONSUMED";
+      throw err;
+    }
+    if (!existsSync(config.paths.inboxFile)) {
+      const err = new Error("Inbound inbox.jsonl not found; cannot verify owner DM consent event.");
+      err.code = "OWNER_DM_EVENT_NOT_FOUND";
+      throw err;
+    }
+    const lines = readFileSync(config.paths.inboxFile, "utf8").split(/\r?\n/).filter(Boolean);
+    let matched = null;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try {
+        const entry = JSON.parse(lines[i]);
+        const entryUserId = String(entry?.userId || "").trim();
+        if (
+          String(entry?.chatId || "").trim() === ownerChatId
+          && String(entry?.messageId || "").trim() === targetMessageId
+          && String(entry?.chatType || "").trim().toLowerCase() === "private"
+          && entry?.senderIsBot !== true
+          && entry?.isBot !== true
+          && entryUserId === ownerChatId
+        ) {
+          matched = entry;
+          break;
+        }
+      } catch {
+        // Ignore malformed inbox lines defensively.
+      }
+    }
+    if (!matched) {
+      const err = new Error(`No verified private non-bot inbound DM authored by owner userId=${ownerChatId} with messageId=${targetMessageId} found in inbox.jsonl.`);
+      err.code = "OWNER_DM_EVENT_NOT_FOUND";
+      throw err;
+    }
+    const normalizedText = String(matched.text || "").trim().replace(/\s+/g, " ");
+    if (!EXPLICIT_OWNER_DM_ON_RE.test(normalizedText)) {
+      const err = new Error("Owner DM message does not contain an explicit opt-in command (expected e.g. '/owner-dm on' or '/status-dm an').");
+      err.code = "OWNER_DM_EXPLICIT_COMMAND_REQUIRED";
+      throw err;
+    }
+    // Strictly require Telegram's own message.date timestamp (never fall back to local receive time ts).
+    let telegramMs = Number.NaN;
+    if (Number.isFinite(Number(matched.telegramDate)) && Number(matched.telegramDate) > 0) {
+      telegramMs = Number(matched.telegramDate) * 1000;
+    } else if (typeof matched.telegramDateIso === "string" && matched.telegramDateIso.trim()) {
+      telegramMs = Date.parse(matched.telegramDateIso);
+    }
+    if (!Number.isFinite(telegramMs) || telegramMs <= 0) {
+      const err = new Error("Owner DM consent event is missing Telegram's own message.date timestamp (local receive ts is not accepted).");
+      err.code = "OWNER_DM_TELEGRAM_TIMESTAMP_REQUIRED";
+      throw err;
+    }
+    const maxAgeMs = Math.max(1000, Number(options.maxAgeMs || DEFAULT_OWNER_DM_CONSENT_MAX_AGE_MS));
+    if (telegramMs > nowMs + 60_000 || (nowMs - telegramMs) > maxAgeMs) {
+      const err = new Error("Owner DM consent event Telegram timestamp is expired or invalid.");
+      err.code = "OWNER_DM_EVENT_EXPIRED";
+      throw err;
+    }
+    if (currentOptIn.revokedAt) {
+      const revokedMs = Date.parse(currentOptIn.revokedAt);
+      if (Number.isFinite(revokedMs) && telegramMs <= revokedMs) {
+        const err = new Error("Owner DM consent command was sent before or at the latest revocation timestamp and cannot re-enable status DMs.");
+        err.code = "OWNER_DM_EVENT_BEFORE_REVOCATION";
+        throw err;
+      }
+    }
+    return {
+      kind: "verified_owner_dm",
+      source: "verified_owner_dm",
+      consumedKey,
+      verifiedEvent: {
+        kind: "verified_owner_dm",
+        chatId: ownerChatId,
+        userId: ownerChatId,
+        messageId: targetMessageId,
+        telegramDateIso: new Date(telegramMs).toISOString()
+      }
+    };
+  }
+
+  const err = new Error(`Unsupported owner DM consent verification kind: ${kind || "(empty)"}`);
+  err.code = "OWNER_DM_VERIFIED_EVENT_REQUIRED";
+  throw err;
+}
+
+export function ownerDmConsentStatus() {
+  const config = loadConfig();
+  const state = loadState(config);
+  return normalizeOwnerDmOptIn(state.ownerDmOptIn);
+}
+
+export function setOwnerDmConsent(enabled, options = {}) {
+  const config = loadConfig();
+  const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+  const ts = new Date(nowMs).toISOString();
+
+  const next = withStateLock(config, () => {
+    const latestState = loadState(config);
+    const current = normalizeOwnerDmOptIn(latestState.ownerDmOptIn);
+    const nextRevision = current.revision + 1;
+
+    let updated;
+    if (enabled === true) {
+      const verified = verifyOwnerConsentEvent(config, current, options, nowMs);
+      const consumedEventIds = verified.consumedKey
+        ? normalizeConsumedEventIds([...current.consumedEventIds, verified.consumedKey])
+        : current.consumedEventIds;
+      updated = {
+        enabled: true,
+        revision: nextRevision,
+        updatedAt: ts,
+        revokedAt: current.revokedAt,
+        source: verified.source,
+        verifiedEvent: verified.verifiedEvent,
+        consumedEventIds
+      };
+    } else {
+      // Immediate revocation (DSGVO Art. 7(3)) always succeeds without friction.
+      updated = {
+        enabled: false,
+        revision: nextRevision,
+        updatedAt: ts,
+        revokedAt: ts,
+        source: String(options.source || "revocation"),
+        verifiedEvent: null,
+        consumedEventIds: current.consumedEventIds
+      };
+    }
+
+    latestState.ownerDmOptIn = updated;
+    saveJson(config.paths.stateFile, scrubIdleBriefArtifactsInPlace(latestState));
+    return updated;
+  });
+
+  appendLog(config.paths.activityFile, `OWNER_DM_CONSENT enabled=${next.enabled ? 1 : 0} rev=${next.revision} source=${next.source}`);
+  return next;
+}
+
+export async function sendOwnerDm(text, options = {}) {
+  const config = loadConfig();
+  const state = loadState(config);
+  const consent = state.ownerDmOptIn && typeof state.ownerDmOptIn === "object"
+    ? state.ownerDmOptIn
+    : { enabled: false };
+  if (consent.enabled !== true) {
+    const err = new Error("Proactive owner DM is disabled (DSGVO Art. 7 opt-in required; enable with owner-dm on).");
+    err.code = "OWNER_DM_CONSENT_REQUIRED";
+    throw err;
+  }
+  const ownerChatId = String(options.ownerChatId || config.ownerChatId || "").trim();
+  if (!ownerChatId) {
+    const err = new Error("BLUN_TELEGRAM_OWNER_CHAT_ID is not configured.");
+    err.code = "OWNER_CHAT_ID_MISSING";
+    throw err;
+  }
+  if (ownerChatId.startsWith("-")) {
+    const err = new Error("BLUN_TELEGRAM_OWNER_CHAT_ID must be a private user chat id, not a group id.");
+    err.code = "OWNER_CHAT_ID_NOT_PRIVATE";
+    throw err;
+  }
+  if (config.allowedChatIds.length > 0 && !config.allowedChatIds.includes(ownerChatId)) {
+    const err = new Error(`Owner chat id ${ownerChatId} is not present in BLUN_TELEGRAM_ALLOWED_CHAT_ID.`);
+    err.code = "OWNER_CHAT_ID_NOT_ALLOWED";
+    throw err;
+  }
+  const rawText = String(text || "").trim();
+  if (!rawText) {
+    throw new Error("Owner DM text cannot be empty.");
+  }
+  // Plain everyday text by default for owner DMs (no raw Markdown noise).
+  const usePlainText = options.plainText !== false;
+  const finalText = usePlainText ? formatPlainTelegramText(rawText) : rawText;
+  const sent = await sendMessage(config, {
+    chatId: ownerChatId,
+    text: finalText,
+    replyToMessageId: options.replyToMessageId ? String(options.replyToMessageId) : undefined
+  });
+  const outbound = {
+    chatId: ownerChatId,
+    messageId: String(sent.message_id),
+    replyToMessageId: options.replyToMessageId ? String(options.replyToMessageId) : "",
+    kind: "owner_dm",
+    status: "confirmed",
+    text: finalText,
+    ts: nowIso(),
+    source: "owner_dm"
+  };
+  state.lastOutbound = outbound;
+  saveStateForConfig(config, state);
+  appendJsonl(config.paths.outboxFile, outbound);
+  appendLog(config.paths.activityFile, `OUT_OWNER_DM chat=${ownerChatId} message=${outbound.messageId}: ${finalText.replace(/\s+/g, " ").slice(0, 160)}`);
+  return {
+    ok: true,
+    status: "confirmed",
+    chatId: ownerChatId,
+    messageId: outbound.messageId,
+    text: finalText,
+    outbound
+  };
+}
+
+export function telegramMenuSummary(options = {}) {
+  const config = loadConfig();
+  const state = loadState(config);
+  const receiptLimit = Math.max(1, Math.min(50, Number(options.receiptLimit || 5) || 5));
+  const rawReceipts = readTail(config.paths.outboxFile, receiptLimit);
+  const recentReceipts = [];
+  for (const line of rawReceipts) {
+    try {
+      const parsed = JSON.parse(line);
+      recentReceipts.push({
+        ts: parsed.ts || null,
+        chatId: parsed.chatId || "",
+        messageId: parsed.messageId || null,
+        kind: parsed.kind || "text",
+        status: parsed.status || "confirmed",
+        fileName: parsed.fileName || null,
+        sizeBytes: parsed.sizeBytes || null,
+        sha256: parsed.sha256 || null,
+        error: parsed.error || null
+      });
+    } catch {
+      // Skip malformed line defensively.
+    }
+  }
+  const consent = normalizeOwnerDmOptIn(state.ownerDmOptIn);
+
+  return {
+    ok: true,
+    agentName: config.agentName,
+    displayName: config.displayName,
+    botTokenConfigured: Boolean(config.botToken),
+    currentThreadId: state.currentThreadId || config.currentThreadId || "",
+    allowedChatIds: [...config.allowedChatIds],
+    groupDeliveryMode: config.groupDeliveryMode,
+    plainTextMode: config.plainTextMode === true,
+    ownerChatConfigured: Boolean(config.ownerChatId),
+    cleanTuiHook: inspectCleanTuiHookStatus(config),
+    attachmentMaxBytes: config.attachmentMaxBytes,
+    queueCount: (state.queue || []).length,
+    queuedCount: (state.queue || []).filter((item) => item.status === "queued").length,
+    ownerDmOptIn: consent,
+    lastInbound: state.lastInbound
+      ? {
+          chatId: state.lastInbound.chatId || "",
+          messageId: state.lastInbound.messageId || "",
+          user: state.lastInbound.user || "",
+          ts: state.lastInbound.ts || null
+        }
+      : null,
+    lastOutbound: state.lastOutbound
+      ? {
+          chatId: state.lastOutbound.chatId || "",
+          messageId: state.lastOutbound.messageId || "",
+          kind: state.lastOutbound.kind || "text",
+          status: state.lastOutbound.status || "confirmed",
+          fileName: state.lastOutbound.fileName || null,
+          ts: state.lastOutbound.ts || null
+        }
+      : null,
+    recentReceipts
+  };
 }
 
 export function tailActivity(lines = 20) {

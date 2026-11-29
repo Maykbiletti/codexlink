@@ -4,6 +4,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startQueuedTextTurnOverWs } from "./app-server-client.js";
 import { runMnemoRuntimeSync } from "./mnemo-policy.js";
+import {
+  buildCleanVisiblePrompt,
+  buildHiddenTurnContext,
+  deleteTurnContextHandoff,
+  writeTurnContextHandoff
+} from "./prompt-handoff.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const runtimeRoot = join(here, "..", "..");
@@ -195,7 +201,7 @@ function buildAgentRuntimeContext(config) {
   return lines.join("\n");
 }
 
-function buildPrompt(config, message) {
+export function buildPrompt(config, message) {
   const compactText = compactInboundText(message);
   const isBriefSummary = compactText.startsWith("Brief von ") || compactText.startsWith("Mnemo Idle");
   const label = isBriefSummary ? "" : compactInboundLabel(message);
@@ -391,8 +397,10 @@ function injectVisibleConsole(config, message, options = {}) {
   };
 }
 
-function buildTurnInput(config, message) {
-  const prompt = buildPrompt(config, message);
+export function buildTurnInput(config, message) {
+  const useCleanHook = config?.cleanTuiHookEnabled === true && Boolean(config?.paths?.turnContextDir);
+  const prompt = useCleanHook ? buildCleanVisiblePrompt(config, message) : buildPrompt(config, message);
+  const hiddenContext = useCleanHook ? buildHiddenTurnContext(config, message) : "";
   const input = [
     {
       type: "text",
@@ -414,6 +422,8 @@ function buildTurnInput(config, message) {
 
   return {
     prompt,
+    hiddenContext,
+    useCleanHook,
     input
   };
 }
@@ -500,9 +510,18 @@ async function runMnemoRuntimeSyncForPrompt(config, message, threadId) {
 }
 
 export async function injectIntoThread(config, message, threadId) {
-  const promptMessage = Object.assign({}, message, { mnemoContextBlock: "" });
+  const promptMessage = Object.assign({}, message, { mnemoContextBlock: message.mnemoContextBlock || "" });
   const turnInput = buildTurnInput(config, promptMessage);
   if (config.appServerWsUrl) {
+    let handoffWritten = false;
+    if (turnInput.useCleanHook && turnInput.hiddenContext) {
+      writeTurnContextHandoff(config.paths.turnContextDir, {
+        threadId,
+        promptText: turnInput.prompt,
+        hiddenContext: turnInput.hiddenContext
+      });
+      handoffWritten = true;
+    }
     const result = await startQueuedTextTurnOverWs({
       wsUrl: config.appServerWsUrl,
       threadId,
@@ -513,6 +532,13 @@ export async function injectIntoThread(config, message, threadId) {
       personality: config.personality || null,
       timeoutMs: config.resumeTimeoutMs
     });
+
+    if (handoffWritten && !result.ok) {
+      deleteTurnContextHandoff(config.paths.turnContextDir, {
+        threadId,
+        promptText: turnInput.prompt
+      });
+    }
 
     if (result.ok) {
       const action = result.steered ? "turn_steered" : "turn_queued";
