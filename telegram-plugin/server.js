@@ -138,7 +138,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           chat_id: { type: "string", description: "Optional target chat id override." },
           plain_text: { type: "boolean", description: "Optional clean plain-text formatting." },
           allow_private_to_group: { type: "boolean", description: "First confirmation when editing a group message from private-DM context." },
-          confirm_group_broadcast: { type: "boolean", description: "Second confirmation when editing a group message from private-DM context." }
+          confirm_group_broadcast: { type: "boolean", description: "Second confirmation when editing a group message from private-DM context." },
+          origin_chat_id: { type: "string", description: "Optional explicit originating conversation chat id." },
+          origin_message_id: { type: "string", description: "Optional explicit originating inbound message id." }
         },
         required: ["message_id", "text"]
       }
@@ -238,7 +240,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           chatId: args.chat_id || "",
           plainText: args.plain_text === true,
           allowPrivateToGroup: args.allow_private_to_group === true,
-          confirmGroupBroadcast: args.confirm_group_broadcast === true
+          confirmGroupBroadcast: args.confirm_group_broadcast === true,
+          originChatId: args.origin_chat_id || "",
+          originMessageId: args.origin_message_id || ""
         })
       );
     case "bridge_send_owner_dm":

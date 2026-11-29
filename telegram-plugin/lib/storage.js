@@ -107,7 +107,8 @@ export function defaultState() {
       updatedAt: null,
       revokedAt: null,
       source: null,
-      verifiedEvent: null
+      verifiedEvent: null,
+      consumedEventIds: []
     }
   };
 }

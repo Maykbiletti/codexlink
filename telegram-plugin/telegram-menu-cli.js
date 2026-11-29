@@ -2,6 +2,7 @@
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import {
+  createLocalOperatorConsentChallenge,
   editMessage,
   listQueue,
   ownerDmConsentStatus,
@@ -153,12 +154,29 @@ async function runInteractiveMenu() {
         }
       } else if (choice === "4") {
         const next = !summary.ownerDmOptIn.enabled;
-        const updated = setOwnerDmConsent(next, next
-          ? { source: "local_operator_cli", verification: { kind: "local_operator_cli", operatorConfirmed: true } }
-          : { source: "cli_menu_revoke" });
-        console.log(updated.enabled
-          ? "Proaktive Status-DM ist jetzt AN (jederzeit mit „owner-dm off“ widerrufbar)."
-          : "Proaktive Status-DM wurde sofort AUS geschaltet (Widerruf gespeichert).");
+        if (next) {
+          const challenge = createLocalOperatorConsentChallenge();
+          console.log(`DSGVO Art. 7 Einwilligung: Zum Aktivieren der proaktiven Status-DM bitte genau folgenden Code eingeben: ${challenge.code}`);
+          const typed = (await rl.question("Bestätigungscode (leer zum Abbrechen): ")).trim();
+          if (!typed) {
+            console.log("Abgebrochen — Status-DM bleibt AUS.");
+            continue;
+          }
+          try {
+            const updated = setOwnerDmConsent(true, {
+              source: "local_operator_cli",
+              verification: { kind: "local_operator_cli", challengeId: challenge.challengeId, responseCode: typed }
+            });
+            console.log(updated.enabled
+              ? "Proaktive Status-DM ist jetzt AN (jederzeit mit „owner-dm off“ widerrufbar)."
+              : "Status-DM bleibt AUS.");
+          } catch (error) {
+            console.error(`Aktivierung abgelehnt: ${error?.message || error}`);
+          }
+        } else {
+          setOwnerDmConsent(false, { source: "cli_menu_revoke" });
+          console.log("Proaktive Status-DM wurde sofort AUS geschaltet (Widerruf gespeichert).");
+        }
       } else if (choice === "5") {
         console.log(formatHelp());
       } else {
@@ -221,17 +239,37 @@ async function main() {
         console.log(flags.json ? JSON.stringify(consent, null, 2) : `Proaktive Status-DM: ${consent.enabled ? "AN" : "AUS"} (Stand: ${consent.updatedAt || "Standard"})`);
         return;
       }
-      if (mode === "on" || mode === "off") {
-        const updated = setOwnerDmConsent(
-          mode === "on",
-          mode === "on"
-            ? (flags["verified-message-id"]
-                ? { source: "verified_owner_dm", verification: { kind: "verified_owner_dm", messageId: flags["verified-message-id"] } }
-                : { source: "local_operator_cli", verification: { kind: "local_operator_cli", operatorConfirmed: true } })
-            : { source: "cli_revoke" }
-        );
+      if (mode === "off") {
+        const updated = setOwnerDmConsent(false, { source: "cli_revoke" });
         console.log(flags.json ? JSON.stringify(updated, null, 2) : `Proaktive Status-DM: ${updated.enabled ? "AN" : "AUS"}`);
         return;
+      }
+      if (mode === "on") {
+        if (flags["verified-message-id"]) {
+          const updated = setOwnerDmConsent(true, {
+            source: "verified_owner_dm",
+            verification: { kind: "verified_owner_dm", messageId: flags["verified-message-id"] }
+          });
+          console.log(flags.json ? JSON.stringify(updated, null, 2) : `Proaktive Status-DM: ${updated.enabled ? "AN" : "AUS"}`);
+          return;
+        }
+        if (!stdin.isTTY) {
+          throw new Error("Proaktive Status-DM kann nicht ohne Bestätigung aktiviert werden: entweder interaktiv im lokalen Terminal starten oder --verified-message-id <id> einer frischen '/owner-dm on'-Privatnachricht angeben.");
+        }
+        const rl = createInterface({ input: stdin, output: stdout });
+        try {
+          const challenge = createLocalOperatorConsentChallenge();
+          console.log(`DSGVO Art. 7 Einwilligung: Zum Aktivieren bitte genau folgenden Einmal-Code eingeben: ${challenge.code}`);
+          const typed = (await rl.question("Bestätigungscode: ")).trim();
+          const updated = setOwnerDmConsent(true, {
+            source: "local_operator_cli",
+            verification: { kind: "local_operator_cli", challengeId: challenge.challengeId, responseCode: typed }
+          });
+          console.log(flags.json ? JSON.stringify(updated, null, 2) : `Proaktive Status-DM: ${updated.enabled ? "AN" : "AUS"}`);
+          return;
+        } finally {
+          rl.close();
+        }
       }
       if (mode === "send") {
         const dmText = positional.slice(1).join(" ").trim();

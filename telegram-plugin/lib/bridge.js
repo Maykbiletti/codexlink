@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { getActiveTurnIdOverWs, listLoadedThreadsOverWs, readThreadOverWs } from "./app-server-client.js";
@@ -1726,6 +1727,27 @@ function markMatchingDeliveryStateInPlace(state, source, updates) {
   return changed;
 }
 
+const MAX_CONSUMED_CONSENT_EVENTS = 200;
+const DEFAULT_OWNER_DM_CONSENT_MAX_AGE_MS = 15 * 60 * 1000;
+const LOCAL_CONSENT_CHALLENGE_TTL_MS = 120 * 1000;
+const EXPLICIT_OWNER_DM_ON_RE = /^(?:\/?owner[-_\s]?dm\s+on|\/?status[-_\s]?dm\s+(?:an|ein|on))$/i;
+const pendingLocalConsentChallenges = new Map();
+
+function normalizeConsumedEventIds(list) {
+  if (!Array.isArray(list)) {
+    return [];
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const key = String(item || "").trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out.slice(-MAX_CONSUMED_CONSENT_EVENTS);
+}
+
 function normalizeOwnerDmOptIn(raw) {
   if (!raw || typeof raw !== "object") {
     return {
@@ -1734,7 +1756,8 @@ function normalizeOwnerDmOptIn(raw) {
       updatedAt: null,
       revokedAt: null,
       source: null,
-      verifiedEvent: null
+      verifiedEvent: null,
+      consumedEventIds: []
     };
   }
   const revision = Number.isSafeInteger(Number(raw.revision)) && Number(raw.revision) >= 0
@@ -1746,32 +1769,36 @@ function normalizeOwnerDmOptIn(raw) {
     updatedAt: raw.updatedAt || null,
     revokedAt: raw.revokedAt || null,
     source: raw.source || null,
-    verifiedEvent: raw.verifiedEvent && typeof raw.verifiedEvent === "object" ? { ...raw.verifiedEvent } : null
+    verifiedEvent: raw.verifiedEvent && typeof raw.verifiedEvent === "object" ? { ...raw.verifiedEvent } : null,
+    consumedEventIds: normalizeConsumedEventIds(raw.consumedEventIds)
   };
 }
 
 export function mergeOwnerDmOptIn(currentRaw, incomingRaw) {
   const current = normalizeOwnerDmOptIn(currentRaw);
   const incoming = normalizeOwnerDmOptIn(incomingRaw);
+  const consumedEventIds = normalizeConsumedEventIds([
+    ...current.consumedEventIds,
+    ...incoming.consumedEventIds
+  ]);
+
+  let winner;
   if (incoming.revision > current.revision) {
-    return incoming;
+    winner = incoming;
+  } else if (current.revision > incoming.revision) {
+    winner = current;
+  } else if (current.enabled !== incoming.enabled) {
+    // Equal revision race: fail-closed revocation (enabled: false) ALWAYS wins over timestamp.
+    winner = current.enabled === false ? current : incoming;
+  } else {
+    const curMs = current.updatedAt ? Date.parse(current.updatedAt) : -1;
+    const incMs = incoming.updatedAt ? Date.parse(incoming.updatedAt) : -1;
+    winner = Number.isFinite(incMs) && Number.isFinite(curMs) && incMs > curMs ? incoming : current;
   }
-  if (current.revision > incoming.revision) {
-    return current;
-  }
-  const curMs = current.updatedAt ? Date.parse(current.updatedAt) : -1;
-  const incMs = incoming.updatedAt ? Date.parse(incoming.updatedAt) : -1;
-  if (Number.isFinite(incMs) && Number.isFinite(curMs) && incMs !== curMs) {
-    return incMs > curMs ? incoming : current;
-  }
-  // Tie or ambiguous timestamps: fail-closed revocation (enabled: false) always wins.
-  if (current.enabled === false) {
-    return current;
-  }
-  if (incoming.enabled === false) {
-    return incoming;
-  }
-  return current;
+  return {
+    ...winner,
+    consumedEventIds
+  };
 }
 
 export function mergeStateSnapshots(currentState, incomingState) {
@@ -4594,6 +4621,52 @@ export async function sendFile(filePath, options = {}) {
   };
 }
 
+function resolveEditOriginEntry(state, options = {}) {
+  const explicitOriginChatId = String(options.originChatId || "").trim();
+  const explicitOriginChatType = String(options.originChatType || "").trim().toLowerCase();
+  const explicitOriginMessageId = String(options.originMessageId || "").trim();
+
+  if (explicitOriginChatId || explicitOriginMessageId) {
+    const matched = [
+      ...(state.pendingReplies || []),
+      ...(state.queue || []),
+      ...(state.lastInbound ? [state.lastInbound] : [])
+    ].find((entry) => {
+      if (explicitOriginMessageId && String(entry?.messageId || "").trim() === explicitOriginMessageId) {
+        return !explicitOriginChatId || String(entry?.chatId || "").trim() === explicitOriginChatId;
+      }
+      return explicitOriginChatId && String(entry?.chatId || "").trim() === explicitOriginChatId;
+    });
+    if (matched) {
+      return matched;
+    }
+    return {
+      chatId: explicitOriginChatId,
+      chatType: explicitOriginChatType || (explicitOriginChatId.startsWith("-") ? "group" : "private")
+    };
+  }
+
+  // Inspect active/triggering inbound conversations (in-flight pending replies & submitted queue turns first).
+  // Fail-closed: if any active/in-flight private DM turn is open, treat private DM as originating context.
+  const activePending = [...(state.pendingReplies || [])].reverse().filter((entry) => isNonTerminalPendingReply(entry));
+  const activePrivatePending = activePending.find((entry) => isPrivateChatType(entry?.chatType));
+  if (activePrivatePending) {
+    return activePrivatePending;
+  }
+  const activeSubmitted = [...(state.queue || [])].reverse().filter((entry) => String(entry?.status || "").toLowerCase() === "submitted");
+  const activePrivateSubmitted = activeSubmitted.find((entry) => isPrivateChatType(entry?.chatType));
+  if (activePrivateSubmitted) {
+    return activePrivateSubmitted;
+  }
+  if (activePending.length > 0) {
+    return activePending[0];
+  }
+  if (activeSubmitted.length > 0) {
+    return activeSubmitted[0];
+  }
+  return state.lastInbound || null;
+}
+
 export async function editMessage(messageId, text, options = {}) {
   const config = loadConfig();
   const state = loadState(config);
@@ -4606,8 +4679,8 @@ export async function editMessage(messageId, text, options = {}) {
     err.code = "EDIT_TARGET_CHAT_NOT_ALLOWED";
     throw err;
   }
-  const contextEntry = findMatchingContextEntry(state, chatId, String(messageId || "").trim(), "");
-  assertNoPrivateDmGroupLeak(config, state, { ...options, chatId }, contextEntry);
+  const originEntry = resolveEditOriginEntry(state, options);
+  assertNoPrivateDmGroupLeak(config, state, { ...options, chatId, source: "manual" }, originEntry);
 
   const rawText = String(text || "").trim();
   const usePlainText = options.plainText === true || (options.plainText !== false && config.plainTextMode === true);
@@ -4639,29 +4712,50 @@ export async function editMessage(messageId, text, options = {}) {
   };
 }
 
-function verifyOwnerConsentEvent(config, options = {}) {
+export function createLocalOperatorConsentChallenge(nowMs = Date.now()) {
+  for (const [id, entry] of pendingLocalConsentChallenges.entries()) {
+    if (entry.expiresAtMs <= nowMs) {
+      pendingLocalConsentChallenges.delete(id);
+    }
+  }
+  const challengeId = randomBytes(12).toString("hex");
+  const code = `BLUN-${randomBytes(3).toString("hex").toUpperCase()}`;
+  const expiresAtMs = nowMs + LOCAL_CONSENT_CHALLENGE_TTL_MS;
+  pendingLocalConsentChallenges.set(challengeId, { code, expiresAtMs });
+  return { challengeId, code, expiresAtMs };
+}
+
+function verifyOwnerConsentEvent(config, currentOptIn, options = {}, nowMs = Date.now()) {
   const verification = options.verification && typeof options.verification === "object"
     ? options.verification
     : null;
   if (!verification) {
-    const err = new Error("Enabling proactive owner DMs requires a verified owner event (verified_owner_dm from inbox.jsonl or local_operator_cli).");
+    const err = new Error("Enabling proactive owner DMs requires a verified owner event (fresh explicit verified_owner_dm or interactive local_operator_cli challenge).");
     err.code = "OWNER_DM_VERIFIED_EVENT_REQUIRED";
     throw err;
   }
 
   const kind = String(verification.kind || "").trim();
   if (kind === "local_operator_cli") {
-    if (verification.operatorConfirmed !== true) {
-      const err = new Error("Local operator confirmation flag is required to enable proactive owner DMs.");
-      err.code = "OWNER_DM_VERIFIED_EVENT_REQUIRED";
+    const challengeId = String(verification.challengeId || "").trim();
+    const responseCode = String(verification.responseCode || "").trim().toUpperCase();
+    const record = challengeId ? pendingLocalConsentChallenges.get(challengeId) : null;
+    if (challengeId) {
+      pendingLocalConsentChallenges.delete(challengeId);
+    }
+    if (!record || record.expiresAtMs <= nowMs || !responseCode || responseCode !== record.code) {
+      const err = new Error("Interactive local operator challenge verification failed or expired; bare boolean flags are not accepted.");
+      err.code = "OWNER_DM_LOCAL_CHALLENGE_FAILED";
       throw err;
     }
     return {
       kind: "local_operator_cli",
       source: "local_operator_cli",
+      consumedKey: null,
       verifiedEvent: {
         kind: "local_operator_cli",
-        confirmedAt: nowIso()
+        challengeId,
+        confirmedAt: new Date(nowMs).toISOString()
       }
     };
   }
@@ -4684,6 +4778,12 @@ function verifyOwnerConsentEvent(config, options = {}) {
       err.code = "OWNER_DM_VERIFIED_EVENT_REQUIRED";
       throw err;
     }
+    const consumedKey = `${ownerChatId}:${targetMessageId}`;
+    if (currentOptIn.consumedEventIds.includes(consumedKey)) {
+      const err = new Error(`Owner DM consent event ${consumedKey} has already been consumed and cannot be replayed.`);
+      err.code = "OWNER_DM_EVENT_ALREADY_CONSUMED";
+      throw err;
+    }
     if (!existsSync(config.paths.inboxFile)) {
       const err = new Error("Inbound inbox.jsonl not found; cannot verify owner DM consent event.");
       err.code = "OWNER_DM_EVENT_NOT_FOUND";
@@ -4694,11 +4794,14 @@ function verifyOwnerConsentEvent(config, options = {}) {
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       try {
         const entry = JSON.parse(lines[i]);
+        const entryUserId = String(entry?.userId || "").trim();
         if (
           String(entry?.chatId || "").trim() === ownerChatId
           && String(entry?.messageId || "").trim() === targetMessageId
           && String(entry?.chatType || "").trim().toLowerCase() === "private"
+          && entry?.senderIsBot !== true
           && entry?.isBot !== true
+          && (!entryUserId || entryUserId === ownerChatId)
         ) {
           matched = entry;
           break;
@@ -4708,18 +4811,32 @@ function verifyOwnerConsentEvent(config, options = {}) {
       }
     }
     if (!matched) {
-      const err = new Error(`No verified private inbound DM from owner chat ${ownerChatId} with messageId=${targetMessageId} found in inbox.jsonl.`);
+      const err = new Error(`No verified private non-bot inbound DM from owner chat ${ownerChatId} with messageId=${targetMessageId} found in inbox.jsonl.`);
       err.code = "OWNER_DM_EVENT_NOT_FOUND";
+      throw err;
+    }
+    const normalizedText = String(matched.text || "").trim().replace(/\s+/g, " ");
+    if (!EXPLICIT_OWNER_DM_ON_RE.test(normalizedText)) {
+      const err = new Error("Owner DM message does not contain an explicit opt-in command (expected e.g. '/owner-dm on' or '/status-dm an').");
+      err.code = "OWNER_DM_EXPLICIT_COMMAND_REQUIRED";
+      throw err;
+    }
+    const maxAgeMs = Math.max(1000, Number(options.maxAgeMs || DEFAULT_OWNER_DM_CONSENT_MAX_AGE_MS));
+    const eventMs = matched.ts ? Date.parse(matched.ts) : Number.NaN;
+    if (!Number.isFinite(eventMs) || eventMs > nowMs + 60_000 || (nowMs - eventMs) > maxAgeMs) {
+      const err = new Error("Owner DM consent event is expired or has an invalid timestamp.");
+      err.code = "OWNER_DM_EVENT_EXPIRED";
       throw err;
     }
     return {
       kind: "verified_owner_dm",
       source: "verified_owner_dm",
+      consumedKey,
       verifiedEvent: {
         kind: "verified_owner_dm",
         chatId: ownerChatId,
         messageId: targetMessageId,
-        eventTs: matched.ts || null
+        eventTs: matched.ts
       }
     };
   }
@@ -4737,36 +4854,47 @@ export function ownerDmConsentStatus() {
 
 export function setOwnerDmConsent(enabled, options = {}) {
   const config = loadConfig();
-  const state = loadState(config);
-  const current = normalizeOwnerDmOptIn(state.ownerDmOptIn);
-  const ts = nowIso();
-  const nextRevision = current.revision + 1;
+  const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+  const ts = new Date(nowMs).toISOString();
 
-  let next;
-  if (enabled === true) {
-    const verified = verifyOwnerConsentEvent(config, options);
-    next = {
-      enabled: true,
-      revision: nextRevision,
-      updatedAt: ts,
-      revokedAt: current.revokedAt,
-      source: verified.source,
-      verifiedEvent: verified.verifiedEvent
-    };
-  } else {
-    // Immediate revocation (DSGVO Art. 7(3)) always succeeds without friction.
-    next = {
-      enabled: false,
-      revision: nextRevision,
-      updatedAt: ts,
-      revokedAt: ts,
-      source: String(options.source || "revocation"),
-      verifiedEvent: null
-    };
-  }
+  const next = withStateLock(config, () => {
+    const latestState = loadState(config);
+    const current = normalizeOwnerDmOptIn(latestState.ownerDmOptIn);
+    const nextRevision = current.revision + 1;
 
-  state.ownerDmOptIn = next;
-  saveStateForConfig(config, state);
+    let updated;
+    if (enabled === true) {
+      const verified = verifyOwnerConsentEvent(config, current, options, nowMs);
+      const consumedEventIds = verified.consumedKey
+        ? normalizeConsumedEventIds([...current.consumedEventIds, verified.consumedKey])
+        : current.consumedEventIds;
+      updated = {
+        enabled: true,
+        revision: nextRevision,
+        updatedAt: ts,
+        revokedAt: current.revokedAt,
+        source: verified.source,
+        verifiedEvent: verified.verifiedEvent,
+        consumedEventIds
+      };
+    } else {
+      // Immediate revocation (DSGVO Art. 7(3)) always succeeds without friction.
+      updated = {
+        enabled: false,
+        revision: nextRevision,
+        updatedAt: ts,
+        revokedAt: ts,
+        source: String(options.source || "revocation"),
+        verifiedEvent: null,
+        consumedEventIds: current.consumedEventIds
+      };
+    }
+
+    latestState.ownerDmOptIn = updated;
+    saveJson(config.paths.stateFile, scrubIdleBriefArtifactsInPlace(latestState));
+    return updated;
+  });
+
   appendLog(config.paths.activityFile, `OWNER_DM_CONSENT enabled=${next.enabled ? 1 : 0} rev=${next.revision} source=${next.source}`);
   return next;
 }
