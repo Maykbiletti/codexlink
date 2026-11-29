@@ -146,10 +146,10 @@ Slash commands and `@` mentions are the recommended universal path because they 
 - `bridge_list_queue`
 - `bridge_inject_next`
 - `bridge_reply`
-- `bridge_send_file` — send local files or photos (`document`, `photo`, `auto`) with symlink/size validation, confirmed receipts (`messageId`, `fileId`, `sha256`), and fail-closed `TELEGRAM_UNCERTAIN_TIMEOUT` protection
-- `bridge_edit_message` — edit an existing bot message in place without chat spam
-- `bridge_send_owner_dm` — send a proactive plain-text owner DM (strict DSGVO Art. 7 opt-in via `owner-dm on`, instantly revocable with `owner-dm off`, requires private allowlisted `BLUN_TELEGRAM_OWNER_CHAT_ID`)
-- `bridge_telegram_menu` — powers the `/telegram` slash menu (`status`, `allowlist`, `recent_receipts`, `owner_dm_on`, `owner_dm_off`)
+- `bridge_send_file` — send local files or photos (`document`, `photo`, `auto`) with fail-closed secret/state/root allowlist validation, symlink/size guards, confirmed receipts (`messageId`, `fileId`, `fileName`, `sha256` — no full host path), and fail-closed `TELEGRAM_UNCERTAIN_TIMEOUT` protection
+- `bridge_edit_message` — edit an existing bot message in place without chat spam (allowlist + server-side origin binding + private-DM leak guard)
+- `bridge_send_owner_dm` — send a proactive plain-text owner DM (strict DSGVO Art. 7 opt-in via verified owner DM command or interactive local CLI challenge, instantly revocable with `owner-dm off`, requires private allowlisted `BLUN_TELEGRAM_OWNER_CHAT_ID`)
+- `bridge_telegram_menu` — powers the `/telegram` slash menu (`status`, `allowlist`, `recent_receipts`, `owner_dm_off`; agent MCP cannot self-enable owner DMs)
 - `bridge_relay_once`
 - `bridge_team_relay_once`
 - `bridge_tail_activity`

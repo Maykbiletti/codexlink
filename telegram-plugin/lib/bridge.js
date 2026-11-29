@@ -4509,6 +4509,11 @@ export async function sendFile(filePath, options = {}) {
   if (!chatId) {
     throw new Error("No chat id available for Telegram file upload.");
   }
+  if (config.allowedChatIds.length > 0 && !config.allowedChatIds.includes(chatId)) {
+    const err = new Error(`Refusing to send file to non-allowlisted Telegram chat ${chatId}.`);
+    err.code = "FILE_SEND_TARGET_CHAT_NOT_ALLOWED";
+    throw err;
+  }
 
   const contextEntry = findMatchingContextEntry(state, chatId, replyToMessageId, telegramThreadId);
   assertNoPrivateDmGroupLeak(config, state, { ...options, chatId, replyToMessageId, telegramThreadId }, contextEntry);
@@ -4517,7 +4522,14 @@ export async function sendFile(filePath, options = {}) {
     kind: options.kind || "document",
     maxBytes: options.maxBytes || config.attachmentMaxBytes,
     fileName: options.fileName,
-    mimeType: options.mimeType
+    mimeType: options.mimeType,
+    allowedRoots: Array.isArray(options.allowedRoots) && options.allowedRoots.length > 0
+      ? options.allowedRoots
+      : config.allowedSendRoots,
+    workingDir: options.workingDir || process.cwd(),
+    exchangeDir: options.exchangeDir || config.exchangeDir || config.paths.attachmentsDir,
+    stateDirs: [config.paths.root, config.paths.legacyRoot],
+    stateInboundDirs: [config.paths.attachmentsDir, join(config.paths.root, "inbox")]
   });
 
   const rawCaption = String(options.caption || "").trim();

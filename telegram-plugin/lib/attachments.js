@@ -1,12 +1,193 @@
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { basename, extname, isAbsolute, resolve } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { basename, delimiter, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const TELEGRAM_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024;
 export const TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 export const TELEGRAM_DEFAULT_SEND_MAX_BYTES = 20 * 1024 * 1024;
 export const TELEGRAM_MAX_CAPTION_CHARS = 1024;
 export const TELEGRAM_MAX_MESSAGE_CHARS = 4096;
+
+const BLOCKED_DIR_SEGMENTS = new Set([
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".docker"
+]);
+
+const BLOCKED_DIR_PAIRS = [
+  [".config", "gh"]
+];
+
+const BLOCKED_BASENAME_PATTERNS = [
+  { label: ".env*", re: /^\.env(?:$|\.|_|-)/i },
+  { label: "*.pem", re: /\.pem$/i },
+  { label: "*.key", re: /\.key$/i },
+  { label: "*.p12/*.pfx/*.jks/*.kdbx", re: /\.(?:p12|pfx|jks|kdbx)$/i },
+  { label: "id_*", re: /^id_/i },
+  { label: "credentials*", re: /^credentials(?:$|[._-])/i },
+  { label: ".git-credentials/.netrc/.npmrc/.pypirc", re: /^\.(?:git-credentials|netrc|npmrc|pypirc)$/i },
+  { label: "access.json", re: /^access\.json$/i },
+  { label: "signing.key", re: /^signing\.key$/i },
+  { label: "*.sqlite*", re: /\.sqlite/i }
+];
+
+function createPolicyError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+export function pathsEqual(left, right, platform = process.platform) {
+  const a = String(left || "");
+  const b = String(right || "");
+  return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+export function isPathWithinDir(candidatePath, rootDir, platform = process.platform) {
+  const a = platform === "win32" ? String(candidatePath || "").toLowerCase() : String(candidatePath || "");
+  const b = platform === "win32" ? String(rootDir || "").toLowerCase() : String(rootDir || "");
+  if (!a || !b) return false;
+  const rel = relative(b, a);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function canonicalizeDirectory(dirPath) {
+  const raw = String(dirPath || "").trim();
+  if (!raw) return "";
+  const resolvedDir = resolve(raw);
+  if (existsSync(resolvedDir)) {
+    try {
+      return realpathSync.native(resolvedDir);
+    } catch {
+      return resolvedDir;
+    }
+  }
+  return resolvedDir;
+}
+
+export function parseAllowedSendRoots(rawValue, platform = process.platform) {
+  const raw = String(rawValue || "").trim();
+  if (!raw) return [];
+  const sepChar = platform === "win32" ? ";" : ":";
+  return raw
+    .split(sepChar)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function splitNormalizedSegments(canonicalPath) {
+  return String(canonicalPath || "")
+    .split(/[\\/]+/u)
+    .filter(Boolean)
+    .map((segment) => segment.toLowerCase());
+}
+
+/**
+ * Fail-closed check blocking secrets, key material, cloud/CLI credential dirs,
+ * databases, and the plugin's own state directory (except its explicit inbound folder).
+ *
+ * Mirrors and extends Claude Code's official Telegram plugin guard
+ * (`claude-plugins-official/telegram` 0.0.7 `server.ts:172-182`, `assertSendable`).
+ */
+export function assertNotSensitiveOrStateFile(canonicalPath, options = {}) {
+  const platform = options.platform || process.platform;
+  const segments = splitNormalizedSegments(canonicalPath);
+  const fileBase = basename(canonicalPath);
+
+  for (const segment of segments.slice(0, -1)) {
+    if (BLOCKED_DIR_SEGMENTS.has(segment)) {
+      throw createPolicyError(
+        "FILE_SEND_BLOCKED_SECRET_DIR",
+        `Refusing to send file from sensitive directory (${segment}).`
+      );
+    }
+  }
+  for (let i = 0; i < segments.length - 2; i += 1) {
+    for (const [first, second] of BLOCKED_DIR_PAIRS) {
+      if (segments[i] === first && segments[i + 1] === second) {
+        throw createPolicyError(
+          "FILE_SEND_BLOCKED_SECRET_DIR",
+          `Refusing to send file from sensitive directory (${first}/${second}).`
+        );
+      }
+    }
+  }
+
+  for (const rule of BLOCKED_BASENAME_PATTERNS) {
+    if (rule.re.test(fileBase)) {
+      throw createPolicyError(
+        "FILE_SEND_BLOCKED_SECRET_NAME",
+        `Refusing to send sensitive file matching blocked pattern (${rule.label}).`
+      );
+    }
+  }
+
+  const stateDirs = (Array.isArray(options.stateDirs) ? options.stateDirs : [options.stateDir])
+    .filter(Boolean)
+    .map(canonicalizeDirectory)
+    .filter(Boolean);
+
+  const inboundDirs = (Array.isArray(options.stateInboundDirs) ? options.stateInboundDirs : [options.stateInboundDir])
+    .filter(Boolean)
+    .map(canonicalizeDirectory)
+    .filter(Boolean);
+
+  for (const stateRoot of stateDirs) {
+    if (isPathWithinDir(canonicalPath, stateRoot, platform)) {
+      const insideInbound = inboundDirs.some((inboundRoot) =>
+        isPathWithinDir(canonicalPath, inboundRoot, platform)
+      );
+      if (!insideInbound) {
+        throw createPolicyError(
+          "FILE_SEND_BLOCKED_PLUGIN_STATE",
+          `Refusing to send plugin state file outside inbound attachments (${stateRoot}${sep}...).`
+        );
+      }
+    }
+  }
+}
+
+export function resolveAllowedSendRoots(options = {}) {
+  const explicit = Array.isArray(options.allowedRoots)
+    ? options.allowedRoots.map((entry) => String(entry || "").trim()).filter(Boolean)
+    : [];
+
+  if (explicit.length > 0) {
+    const resolved = [];
+    for (const entry of explicit) {
+      const canonicalRoot = canonicalizeDirectory(entry);
+      if (canonicalRoot && existsSync(canonicalRoot)) {
+        resolved.push(canonicalRoot);
+      }
+    }
+    if (resolved.length === 0) {
+      throw createPolicyError(
+        "FILE_SEND_NO_VALID_ALLOWED_ROOTS",
+        "Configured allowed send roots contain no existing directory; refusing file send."
+      );
+    }
+    return Array.from(new Set(resolved));
+  }
+
+  const defaults = [
+    options.workingDir || process.cwd(),
+    options.exchangeDir || ""
+  ]
+    .map((entry) => String(entry || "").trim())
+    .filter(Boolean)
+    .map(canonicalizeDirectory)
+    .filter((entry) => entry && existsSync(entry));
+
+  if (defaults.length === 0) {
+    throw createPolicyError(
+      "FILE_SEND_NO_VALID_ALLOWED_ROOTS",
+      "No valid default allowed send root is available; refusing file send."
+    );
+  }
+  return Array.from(new Set(defaults));
+}
 
 export const MIME_BY_EXT = Object.freeze({
   ".jpg": "image/jpeg",
@@ -53,32 +234,47 @@ export function sha256Hex(buffer) {
 
 /**
  * Validate an explicitly chosen local file before reading it into memory.
- * Rejects symlinks, directories, empty files, and oversized payloads fail-closed.
+ * Rejects symlinks, directories, sensitive/state paths, paths outside allowed roots,
+ * empty files, and oversized payloads fail-closed.
  */
 export function validateLocalFileForSend(filePath, options = {}) {
+  const platform = options.platform || process.platform;
   const raw = String(filePath || "").trim();
   if (!raw) {
-    throw new Error("An explicit file_path is required.");
+    throw createPolicyError("FILE_SEND_PATH_REQUIRED", "An explicit file_path is required.");
   }
-  const resolved = isAbsolute(raw) ? resolve(raw) : resolve(process.cwd(), raw);
+  const baseCwd = options.workingDir || process.cwd();
+  const resolved = isAbsolute(raw) ? resolve(raw) : resolve(baseCwd, raw);
   let lstat;
   try {
     lstat = lstatSync(resolved);
   } catch (error) {
-    throw new Error(`File cannot be accessed: ${error?.code || error?.message || error}`);
+    throw createPolicyError("FILE_SEND_NOT_ACCESSIBLE", `File cannot be accessed: ${error?.code || error?.message || error}`);
   }
   if (lstat.isSymbolicLink()) {
-    throw new Error("Refusing to send symbolic link.");
+    throw createPolicyError("FILE_SEND_SYMLINK", "Refusing to send symbolic link.");
   }
   if (!lstat.isFile()) {
-    throw new Error("Target path must be a regular file.");
+    throw createPolicyError("FILE_SEND_NOT_REGULAR", "Target path must be a regular file.");
   }
   const canonical = realpathSync.native(resolved);
-  if (canonical.toLowerCase() !== resolved.toLowerCase()) {
-    throw new Error("Refusing to send file through symlinked parent directory.");
+  if (!pathsEqual(canonical, resolved, platform)) {
+    throw createPolicyError("FILE_SEND_SYMLINK_PARENT", "Refusing to send file through symlinked parent directory.");
   }
+
+  assertNotSensitiveOrStateFile(canonical, { ...options, platform });
+
+  const allowedRoots = resolveAllowedSendRoots(options);
+  const insideAllowedRoot = allowedRoots.some((rootDir) => isPathWithinDir(canonical, rootDir, platform));
+  if (!insideAllowedRoot) {
+    throw createPolicyError(
+      "FILE_SEND_OUTSIDE_ALLOWED_ROOTS",
+      "Refusing to send file outside allowed working/exchange directories."
+    );
+  }
+
   if (lstat.size <= 0) {
-    throw new Error("Refusing to send an empty file (0 bytes).");
+    throw createPolicyError("FILE_SEND_EMPTY", "Refusing to send an empty file (0 bytes).");
   }
 
   const requestedKind = String(options.kind || "document").trim().toLowerCase();

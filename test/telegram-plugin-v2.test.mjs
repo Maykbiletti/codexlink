@@ -10,6 +10,8 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import {
   formatPlainTelegramText,
+  parseAllowedSendRoots,
+  pathsEqual,
   sanitizeFileName,
   sha256Hex,
   validateLocalFileForSend
@@ -49,7 +51,9 @@ function withTempEnv(t, overrides = {}) {
     "BLUN_TELEGRAM_PLAIN_TEXT",
     "BLUN_TELEGRAM_CLEAN_TUI_HOOK",
     "BLUN_TELEGRAM_TEAM_RELAY_MODE",
-    "BLUN_TELEGRAM_AGENT_NAME"
+    "BLUN_TELEGRAM_AGENT_NAME",
+    "BLUN_TELEGRAM_ALLOWED_SEND_ROOTS",
+    "BLUN_TELEGRAM_EXCHANGE_DIR"
   ];
   for (const k of keys) {
     prev[k] = process.env[k];
@@ -62,6 +66,7 @@ function withTempEnv(t, overrides = {}) {
     BLUN_TELEGRAM_OWNER_CHAT_ID: "123456789",
     BLUN_TELEGRAM_TEAM_RELAY_MODE: "off",
     BLUN_TELEGRAM_AGENT_NAME: "testbot",
+    BLUN_TELEGRAM_ALLOWED_SEND_ROOTS: dir,
     ...overrides
   };
   for (const [k, v] of Object.entries(applied)) {
@@ -110,13 +115,14 @@ async function startMockTelegramServer(t, handler) {
   };
 }
 
-test("attachments validation: accepts regular doc/photo/auto, rejects missing/dir/empty/oversized/symlink", (t) => {
+test("attachments validation: accepts regular doc/photo/auto inside allowed roots, rejects missing/dir/empty/oversized/symlink", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "codexlink-att-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const rootOpts = { allowedRoots: [dir] };
 
   const docPath = join(dir, "bericht.txt");
   writeFileSync(docPath, "Prüfbericht für BLUN mit Umlauten: äöüß", "utf8");
-  const preparedDoc = validateLocalFileForSend(docPath, { kind: "document" });
+  const preparedDoc = validateLocalFileForSend(docPath, { ...rootOpts, kind: "document" });
   assert.equal(preparedDoc.kind, "document");
   assert.equal(preparedDoc.fileName, "bericht.txt");
   assert.equal(preparedDoc.mimeType, "text/plain");
@@ -124,26 +130,135 @@ test("attachments validation: accepts regular doc/photo/auto, rejects missing/di
 
   const pngPath = join(dir, "shot.png");
   writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-  const preparedAuto = validateLocalFileForSend(pngPath, { kind: "auto" });
+  const preparedAuto = validateLocalFileForSend(pngPath, { ...rootOpts, kind: "auto" });
   assert.equal(preparedAuto.kind, "photo");
   assert.equal(preparedAuto.mimeType, "image/png");
 
   const emptyPath = join(dir, "empty.txt");
   writeFileSync(emptyPath, "");
-  assert.throws(() => validateLocalFileForSend(emptyPath), /empty file/i);
-  assert.throws(() => validateLocalFileForSend(dir), /regular file/i);
-  assert.throws(() => validateLocalFileForSend(join(dir, "missing.txt")), /cannot be accessed/i);
-  assert.throws(() => validateLocalFileForSend(docPath, { maxBytes: 5 }), /exceeds size limit/i);
+  assert.throws(() => validateLocalFileForSend(emptyPath, rootOpts), /empty file/i);
+  assert.throws(() => validateLocalFileForSend(dir, rootOpts), /regular file/i);
+  assert.throws(() => validateLocalFileForSend(join(dir, "missing.txt"), rootOpts), /cannot be accessed/i);
+  assert.throws(() => validateLocalFileForSend(docPath, { ...rootOpts, maxBytes: 5 }), /exceeds size limit/i);
   assert.equal(sanitizeFileName("../bad:name?.pdf"), "bad_name_.pdf");
 
   // Symlink test (skip gracefully on Windows if developer mode / symlink privilege is absent)
   const linkPath = join(dir, "link.txt");
   try {
     symlinkSync(docPath, linkPath);
-    assert.throws(() => validateLocalFileForSend(linkPath), /symbolic link/i);
+    assert.throws(() => validateLocalFileForSend(linkPath, rootOpts), /symbolic link/i);
   } catch (err) {
     if (err?.code !== "EPERM" && err?.code !== "EACCES") throw err;
   }
+});
+
+test("attachments fail-closed security guards: blocks every secret/state pattern, enforces allowed roots, and respects OS path casing", (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), "codexlink-sec-work-"));
+  const outsideDir = mkdtempSync(join(tmpdir(), "codexlink-sec-out-"));
+  const stateDir = join(workDir, "plugin-state");
+  const inboundDir = join(stateDir, "attachments");
+  t.after(() => {
+    rmSync(workDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+  mkdirSync(inboundDir, { recursive: true });
+
+  const opts = {
+    workingDir: workDir,
+    exchangeDir: inboundDir,
+    stateDirs: [stateDir],
+    stateInboundDirs: [inboundDir]
+  };
+
+  // 1. Every sensitive filename rule must fail closed even inside an allowed working root
+  const blockedNames = [
+    ".env",
+    ".env.local",
+    ".env.production",
+    "server.pem",
+    "tls.key",
+    "signing.key",
+    "id_rsa",
+    "id_ed25519",
+    "credentials",
+    "credentials.json",
+    "access.json",
+    "memory.sqlite",
+    "memory.sqlite3",
+    "memory.sqlite-wal"
+  ];
+  for (const name of blockedNames) {
+    const file = join(workDir, name);
+    writeFileSync(file, "sensitive-test-payload", "utf8");
+    assert.throws(
+      () => validateLocalFileForSend(file, opts),
+      (err) => err?.code === "FILE_SEND_BLOCKED_SECRET_NAME",
+      `Expected ${name} to be blocked`
+    );
+  }
+
+  // 2. Every sensitive directory segment (.ssh, .aws, .config/gh) must fail closed even inside allowed root
+  const blockedDirs = [
+    join(workDir, ".ssh", "config"),
+    join(workDir, ".aws", "config"),
+    join(workDir, ".config", "gh", "hosts.yml")
+  ];
+  for (const file of blockedDirs) {
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, "sensitive-dir-payload", "utf8");
+    assert.throws(
+      () => validateLocalFileForSend(file, opts),
+      (err) => err?.code === "FILE_SEND_BLOCKED_SECRET_DIR",
+      `Expected ${file} to be blocked`
+    );
+  }
+
+  // 3. Plugin state directory files are blocked EXCEPT benign files in inbound attachments
+  for (const stateFile of ["state.json", "inbox.jsonl", "outbox.jsonl", "bot.pid"]) {
+    const file = join(stateDir, stateFile);
+    writeFileSync(file, "state-payload", "utf8");
+    assert.throws(
+      () => validateLocalFileForSend(file, opts),
+      (err) => err?.code === "FILE_SEND_BLOCKED_PLUGIN_STATE",
+      `Expected plugin state file ${stateFile} to be blocked`
+    );
+  }
+  const benignInbound = join(inboundDir, "incoming-shot.png");
+  writeFileSync(benignInbound, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]));
+  assert.equal(validateLocalFileForSend(benignInbound, opts).fileName, "incoming-shot.png");
+
+  // Even inside inbound attachments, secret filenames (e.g. .env, access.json) stay blocked
+  const sneakyInbound = join(inboundDir, "access.json");
+  writeFileSync(sneakyInbound, "{}", "utf8");
+  assert.throws(
+    () => validateLocalFileForSend(sneakyInbound, opts),
+    (err) => err?.code === "FILE_SEND_BLOCKED_SECRET_NAME"
+  );
+
+  // 4. Allowed roots: benign file outside workingDir/exchangeDir fails closed; explicit allowedRoots allows it
+  const outsideDoc = join(outsideDir, "report.txt");
+  writeFileSync(outsideDoc, "outside report", "utf8");
+  assert.throws(
+    () => validateLocalFileForSend(outsideDoc, opts),
+    (err) => err?.code === "FILE_SEND_OUTSIDE_ALLOWED_ROOTS"
+  );
+  assert.equal(
+    validateLocalFileForSend(outsideDoc, { ...opts, allowedRoots: [outsideDir] }).fileName,
+    "report.txt"
+  );
+  // Explicit allowedRoots pointing only to non-existent directories fails closed
+  assert.throws(
+    () => validateLocalFileForSend(outsideDoc, { ...opts, allowedRoots: [join(outsideDir, "does-not-exist")] }),
+    (err) => err?.code === "FILE_SEND_NO_VALID_ALLOWED_ROOTS"
+  );
+
+  // 5. OS-aware canonical vs resolved comparison: case-insensitive ONLY on win32, exact on POSIX
+  assert.equal(pathsEqual("C:\\Work\\File.txt", "c:\\work\\file.txt", "win32"), true);
+  assert.equal(pathsEqual("/Work/File.txt", "/work/file.txt", "linux"), false);
+  assert.equal(pathsEqual("/Work/File.txt", "/Work/File.txt", "linux"), true);
+  assert.equal(pathsEqual("/Work/File.txt", "/work/file.txt", "darwin"), false);
+  assert.deepEqual(parseAllowedSendRoots("C:\\A;D:\\B", "win32"), ["C:\\A", "D:\\B"]);
+  assert.deepEqual(parseAllowedSendRoots("/srv/a:/srv/b", "linux"), ["/srv/a", "/srv/b"]);
 });
 
 test("formatPlainTelegramText strips Markdown artifacts and local file links while keeping German umlauts", () => {
@@ -218,11 +333,32 @@ test("sendFile uploads document & photo with multipart body, reply/thread routin
   );
   assert.equal(mock.requests.length, 2);
 
-  // Verify receipts persisted in outbox.jsonl
-  const outbox = readFileSync(join(stateDir, "outbox.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  // Verify receipts persisted in outbox.jsonl contain hash + basename only (no full host path)
+  const rawOutbox = readFileSync(join(stateDir, "outbox.jsonl"), "utf8");
+  assert.equal(rawOutbox.includes(dir), false);
+  const outbox = rawOutbox.trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(outbox.length, 2);
   assert.equal(outbox[0].status, "confirmed");
   assert.equal(outbox[0].sha256, docRes.sha256);
+
+  // Verify sendFile fails closed on plugin state / secret files and non-allowlisted chat without hitting Telegram API
+  const envSecret = join(stateDir, ".env");
+  writeFileSync(envSecret, "BLUN_TELEGRAM_BOT_TOKEN=secret\n", "utf8");
+  await assert.rejects(
+    sendFile(envSecret, { chatId: "123456789" }),
+    (err) => err?.code === "FILE_SEND_BLOCKED_SECRET_NAME"
+  );
+  const stateJson = join(stateDir, "state.json");
+  writeFileSync(stateJson, "{}\n", "utf8");
+  await assert.rejects(
+    sendFile(stateJson, { chatId: "123456789" }),
+    (err) => err?.code === "FILE_SEND_BLOCKED_PLUGIN_STATE"
+  );
+  await assert.rejects(
+    sendFile(docPath, { chatId: "999999999" }),
+    (err) => err?.code === "FILE_SEND_TARGET_CHAT_NOT_ALLOWED"
+  );
+  assert.equal(mock.requests.length, 2);
 });
 
 test("sendFile timeout logs uncertain_timeout without blind retry, and blocks private-DM to group leak", async (t) => {

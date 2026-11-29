@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join, normalize, resolve } from "node:path";
+import { parseAllowedSendRoots } from "./attachments.js";
 import { ensureStateLayout, getPaths } from "./paths.js";
 
 function readDotEnvFile(path) {
@@ -149,6 +150,8 @@ export function loadConfig() {
     ambientQueueTtlMs: Number.parseInt(env.BLUN_TELEGRAM_AMBIENT_QUEUE_TTL_MS || "600000", 10) || 600000,
     pendingReplyTimeoutMs: Number.parseInt(env.BLUN_TELEGRAM_PENDING_REPLY_TIMEOUT_MS || "1800000", 10) || 1800000,
     attachmentMaxBytes: Number.parseInt(env.BLUN_TELEGRAM_ATTACHMENT_MAX_BYTES || "52428800", 10) || 52428800,
+    allowedSendRoots: parseAllowedSendRoots(env.BLUN_TELEGRAM_ALLOWED_SEND_ROOTS || ""),
+    exchangeDir: env.BLUN_TELEGRAM_EXCHANGE_DIR?.trim() || paths.attachmentsDir,
     progressFallbackMs: Number.parseInt(env.BLUN_TELEGRAM_PROGRESS_FALLBACK_MS || "20000", 10) || 20000,
     progressRelayMode: env.BLUN_TELEGRAM_PROGRESS_RELAY?.trim().toLowerCase() || "status",
     teamRelayMode,
