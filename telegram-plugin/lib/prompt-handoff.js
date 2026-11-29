@@ -156,6 +156,11 @@ export function buildHiddenTurnContext(config, message) {
     sections.push(String(message.mnemoContextBlock).trim());
   }
 
+  const agentGroupContextBlock = String(message?.agentGroupContextBlock || "").trim();
+  if (agentGroupContextBlock) {
+    sections.push(agentGroupContextBlock);
+  }
+
   const buffered = formatBufferedConversationContext(message);
   if (buffered.length > 0) {
     sections.push(buffered.join("\n"));

@@ -290,9 +290,9 @@ async function main() {
         throw new Error("Verwendung: blun-codex telegram send-file <pfad> [--chat <id>] [--reply-to <id>] [--thread <id>] [--caption <text>] [--photo|--document|--auto] [--plain]");
       }
       const result = await sendFile(filePath, {
-        chatId: flags.chat || "",
-        replyToMessageId: flags["reply-to"] || "",
-        telegramThreadId: flags.thread || "",
+        chatId: flags.chat || undefined,
+        replyToMessageId: flags["reply-to"] || undefined,
+        telegramThreadId: flags.thread || undefined,
         caption: flags.caption || "",
         kind: flags.kind || "document",
         plainText: flags.plainText === true,

@@ -59,6 +59,7 @@ test("hidden turn context preserves full routing scope, message id, sender, Mnem
   const cfg = { cleanTuiHookEnabled: true, agentName: "assistant" };
   const withBuffered = {
     ...groupMessage,
+    agentGroupContextBlock: "[Recent agent group catch-up]\n@otto: Release 9.1.700 live.\n[/Recent agent group catch-up]",
     bufferedContext: [{
       chatId: "-1001234567890",
       messageId: "44000",
@@ -81,6 +82,8 @@ test("hidden turn context preserves full routing scope, message id, sender, Mnem
   assert.match(hidden, /message_id=44001/);
   assert.match(hidden, /Operator/);
   assert.match(hidden, /\[Mnemo Runtime Turn\]/);
+  assert.match(hidden, /\[Recent agent group catch-up\]/);
+  assert.match(hidden, /Release 9\.1\.700 live/);
   assert.match(hidden, /Buffered Telegram context/);
   assert.match(hidden, /Vorheriger Kontext/);
   assert.match(hidden, /C:\\tmp\\report\.pdf/);

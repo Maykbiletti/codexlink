@@ -225,9 +225,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         await sendFile(String(args.file_path || ""), {
           caption: String(args.caption || ""),
           kind: String(args.kind || "document"),
-          chatId: args.chat_id || "",
-          replyToMessageId: args.reply_to_message_id || "",
-          telegramThreadId: args.telegram_thread_id || "",
+          chatId: args.chat_id || undefined,
+          replyToMessageId: args.reply_to_message_id || undefined,
+          telegramThreadId: args.telegram_thread_id || undefined,
           plainText: args.plain_text === true,
           allowSendingWithoutReply: args.allow_sending_without_reply === true,
           allowPrivateToGroup: args.allow_private_to_group === true,

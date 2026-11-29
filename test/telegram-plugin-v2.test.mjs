@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import {
   formatPlainTelegramText,
   sanitizeFileName,
@@ -623,4 +626,46 @@ test("telegramMenuSummary & CLI redact bot token, expose cleanTuiHook, and toggl
 
   const offJson = JSON.parse(execFileSync(process.execPath, [cliScript, "owner-dm", "off", "--json"], { env: cliEnv, encoding: "utf8" }));
   assert.equal(offJson.enabled, false);
+});
+
+test("CLI send-file preserves omitted reply_to and thread_id fallback to latest inbound forum topic", async (t) => {
+  const mock = await startMockTelegramServer(t, async (_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      ok: true,
+      result: {
+        message_id: 7099,
+        document: { file_id: "TOPIC_DOC_1", file_unique_id: "TOPIC_UNIQ_1" }
+      }
+    }));
+  });
+
+  const { dir, stateDir } = withTempEnv(t, { BLUN_TELEGRAM_API_BASE_URL: mock.baseUrl });
+  const docPath = join(dir, "topic-note.txt");
+  writeFileSync(docPath, "Themen-Upload", "utf8");
+  writeFileSync(join(stateDir, "state.json"), JSON.stringify({
+    lastInbound: {
+      chatId: "-1001234567890",
+      chatType: "supergroup",
+      messageId: "44510",
+      telegramThreadId: "77",
+      ts: new Date().toISOString()
+    },
+    queue: [],
+    pendingReplies: []
+  }), "utf8");
+
+  const cliEnv = {
+    ...process.env,
+    BLUN_TELEGRAM_STATE_DIR: stateDir,
+    BLUN_TELEGRAM_API_BASE_URL: mock.baseUrl
+  };
+  const { stdout } = await execFileAsync(process.execPath, [cliScript, "send-file", docPath], { env: cliEnv, encoding: "utf8" });
+  const out = JSON.parse(stdout);
+  assert.equal(out.ok, true);
+  assert.equal(out.replyToMessageId, "44510");
+  assert.equal(out.telegramThreadId, "77");
+  assert.match(mock.requests[0].bodyText, /name="chat_id"\r\n\r\n-1001234567890/);
+  assert.match(mock.requests[0].bodyText, /name="reply_to_message_id"\r\n\r\n44510/);
+  assert.match(mock.requests[0].bodyText, /name="message_thread_id"\r\n\r\n77/);
 });
