@@ -42,13 +42,14 @@ export function getPaths() {
     teamRelayCursorFile: join(root, "team-relay.cursor.json"),
     historyFile: join(codexHome, "history.jsonl"),
     promptsDir: join(root, "prompts"),
-    responsesDir: join(root, "responses")
+    responsesDir: join(root, "responses"),
+    turnContextDir: join(root, "turn-context")
   };
 }
 
 export function ensureStateLayout() {
   const paths = getPaths();
-  for (const dir of [paths.root, paths.promptsDir, paths.responsesDir, paths.runtimeDir, paths.attachmentsDir]) {
+  for (const dir of [paths.root, paths.promptsDir, paths.responsesDir, paths.runtimeDir, paths.attachmentsDir, paths.turnContextDir]) {
     if (!existsSync(dir)) {
       mkdirSync(dir, { recursive: true });
     }

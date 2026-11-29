@@ -8,6 +8,9 @@
     "blun-codex": "bin/blun-codex.js",
     "codexlink": "bin/blun-codex.js"
   },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
   "files": [
     "bin/",
     "profiles/default.json",

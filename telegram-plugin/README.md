@@ -146,9 +146,19 @@ Slash commands and `@` mentions are the recommended universal path because they 
 - `bridge_list_queue`
 - `bridge_inject_next`
 - `bridge_reply`
+- `bridge_send_file` — send local files or photos (`document`, `photo`, `auto`) with symlink/size validation, confirmed receipts (`messageId`, `fileId`, `sha256`), and fail-closed `TELEGRAM_UNCERTAIN_TIMEOUT` protection
+- `bridge_edit_message` — edit an existing bot message in place without chat spam
+- `bridge_send_owner_dm` — send a proactive plain-text owner DM (strict DSGVO Art. 7 opt-in via `owner-dm on`, instantly revocable with `owner-dm off`, requires private allowlisted `BLUN_TELEGRAM_OWNER_CHAT_ID`)
+- `bridge_telegram_menu` — powers the `/telegram` slash menu (`status`, `allowlist`, `recent_receipts`, `owner_dm_on`, `owner_dm_off`)
 - `bridge_relay_once`
 - `bridge_team_relay_once`
 - `bridge_tail_activity`
+
+## `/telegram` Menu & Clean TUI Hook
+
+- Terminal CLI: `blun-codex telegram [menu|status|send-file|edit|receipts|queue|owner-dm|help]`
+- Codex plugin skill: `skills/telegram/SKILL.md` (`/telegram` inside Codex)
+- Clean TUI Hook (opt-in via `BLUN_TELEGRAM_CLEAN_TUI_HOOK=1`): renders clean `[Telegram · Sender] message` lines (or `[Telegram] message` with `BLUN_TELEGRAM_CLEAN_TUI_TAG_ONLY=1`) in the console while delivering routing metadata, Mnemo context, and attachment paths via a single-use SHA-256 `UserPromptSubmit` hook (`hooks/telegram-context-hook.mjs`) with strict cross-thread isolation (DSGVO Art. 5).
 
 ## Runtime split
 
