@@ -2037,6 +2037,10 @@ function normalizeInbound(message, updateType = "message") {
     userId: sender.id ? String(sender.id) : "",
     text,
     attachment: pickTelegramAttachment(message),
+    telegramDate: Number.isFinite(Number(message.date)) && Number(message.date) > 0 ? Number(message.date) : null,
+    telegramDateIso: Number.isFinite(Number(message.date)) && Number(message.date) > 0
+      ? new Date(Number(message.date) * 1000).toISOString()
+      : null,
     ts: nowIso(),
     intent: "message",
     relevance: "ambient",
@@ -4621,50 +4625,71 @@ export async function sendFile(filePath, options = {}) {
   };
 }
 
-function resolveEditOriginEntry(state, options = {}) {
-  const explicitOriginChatId = String(options.originChatId || "").trim();
-  const explicitOriginChatType = String(options.originChatType || "").trim().toLowerCase();
-  const explicitOriginMessageId = String(options.originMessageId || "").trim();
-
-  if (explicitOriginChatId || explicitOriginMessageId) {
-    const matched = [
-      ...(state.pendingReplies || []),
-      ...(state.queue || []),
-      ...(state.lastInbound ? [state.lastInbound] : [])
-    ].find((entry) => {
-      if (explicitOriginMessageId && String(entry?.messageId || "").trim() === explicitOriginMessageId) {
-        return !explicitOriginChatId || String(entry?.chatId || "").trim() === explicitOriginChatId;
-      }
-      return explicitOriginChatId && String(entry?.chatId || "").trim() === explicitOriginChatId;
-    });
-    if (matched) {
-      return matched;
-    }
-    return {
-      chatId: explicitOriginChatId,
-      chatType: explicitOriginChatType || (explicitOriginChatId.startsWith("-") ? "group" : "private")
-    };
-  }
-
-  // Inspect active/triggering inbound conversations (in-flight pending replies & submitted queue turns first).
-  // Fail-closed: if any active/in-flight private DM turn is open, treat private DM as originating context.
+function resolveServerSideEditOrigin(state) {
+  // Server-side origin binding ONLY (caller cannot override or spoof away active private context).
   const activePending = [...(state.pendingReplies || [])].reverse().filter((entry) => isNonTerminalPendingReply(entry));
   const activePrivatePending = activePending.find((entry) => isPrivateChatType(entry?.chatType));
   if (activePrivatePending) {
-    return activePrivatePending;
+    return { entry: activePrivatePending, isActivePrivate: true, hasActive: true };
   }
   const activeSubmitted = [...(state.queue || [])].reverse().filter((entry) => String(entry?.status || "").toLowerCase() === "submitted");
   const activePrivateSubmitted = activeSubmitted.find((entry) => isPrivateChatType(entry?.chatType));
   if (activePrivateSubmitted) {
-    return activePrivateSubmitted;
+    return { entry: activePrivateSubmitted, isActivePrivate: true, hasActive: true };
   }
   if (activePending.length > 0) {
-    return activePending[0];
+    return { entry: activePending[0], isActivePrivate: false, hasActive: true };
   }
   if (activeSubmitted.length > 0) {
-    return activeSubmitted[0];
+    return { entry: activeSubmitted[0], isActivePrivate: false, hasActive: true };
   }
-  return state.lastInbound || null;
+  if (state.lastInbound) {
+    return {
+      entry: state.lastInbound,
+      isActivePrivate: isPrivateChatType(state.lastInbound.chatType),
+      hasActive: false
+    };
+  }
+  return { entry: null, isActivePrivate: false, hasActive: false };
+}
+
+function assertSafeEditOrigin(config, state, chatId, options = {}) {
+  const explicitGroupBroadcast = isExplicitTrue(options.allowPrivateToGroup) && isExplicitTrue(options.confirmGroupBroadcast);
+  const serverOrigin = resolveServerSideEditOrigin(state);
+  const callerOriginChatId = String(options.originChatId || "").trim();
+  const callerOriginMessageId = String(options.originMessageId || "").trim();
+  const isGroupTarget = chatId.startsWith("-");
+
+  // 1. Active or latest server-side private-DM context can NEVER be overridden by caller-supplied origin hints.
+  if (serverOrigin.isActivePrivate && String(serverOrigin.entry?.chatId || "").trim() !== chatId) {
+    assertNoPrivateDmGroupLeak(config, state, { ...options, chatId, source: "manual" }, serverOrigin.entry);
+  }
+
+  // 2. For group edits without explicit double confirmation: require unambiguous, non-contradictory server-side origin matching target group.
+  if (isGroupTarget && config.privateDmGroupGuard && !explicitGroupBroadcast) {
+    const serverChatId = String(serverOrigin.entry?.chatId || "").trim();
+    const serverMsgId = String(serverOrigin.entry?.messageId || "").trim();
+    if (!serverOrigin.entry || !serverChatId) {
+      const err = new Error(`Refusing group edit to ${chatId} without verified server-side originating conversation.`);
+      err.code = "EDIT_ORIGIN_MISSING";
+      throw err;
+    }
+    if (serverChatId !== chatId) {
+      const err = new Error(`Refusing group edit to ${chatId}: active originating conversation belongs to ${serverChatId}.`);
+      err.code = "EDIT_ORIGIN_MISMATCH";
+      throw err;
+    }
+    if (callerOriginChatId && callerOriginChatId !== serverChatId) {
+      const err = new Error(`Refusing group edit: caller originChatId (${callerOriginChatId}) contradicts server-side origin (${serverChatId}).`);
+      err.code = "EDIT_ORIGIN_CONTRADICTION";
+      throw err;
+    }
+    if (callerOriginMessageId && serverMsgId && callerOriginMessageId !== serverMsgId) {
+      const err = new Error(`Refusing group edit: caller originMessageId (${callerOriginMessageId}) contradicts active server-side origin (${serverMsgId}).`);
+      err.code = "EDIT_ORIGIN_CONTRADICTION";
+      throw err;
+    }
+  }
 }
 
 export async function editMessage(messageId, text, options = {}) {
@@ -4679,8 +4704,7 @@ export async function editMessage(messageId, text, options = {}) {
     err.code = "EDIT_TARGET_CHAT_NOT_ALLOWED";
     throw err;
   }
-  const originEntry = resolveEditOriginEntry(state, options);
-  assertNoPrivateDmGroupLeak(config, state, { ...options, chatId, source: "manual" }, originEntry);
+  assertSafeEditOrigin(config, state, chatId, options);
 
   const rawText = String(text || "").trim();
   const usePlainText = options.plainText === true || (options.plainText !== false && config.plainTextMode === true);
@@ -4801,7 +4825,7 @@ function verifyOwnerConsentEvent(config, currentOptIn, options = {}, nowMs = Dat
           && String(entry?.chatType || "").trim().toLowerCase() === "private"
           && entry?.senderIsBot !== true
           && entry?.isBot !== true
-          && (!entryUserId || entryUserId === ownerChatId)
+          && entryUserId === ownerChatId
         ) {
           matched = entry;
           break;
@@ -4811,7 +4835,7 @@ function verifyOwnerConsentEvent(config, currentOptIn, options = {}, nowMs = Dat
       }
     }
     if (!matched) {
-      const err = new Error(`No verified private non-bot inbound DM from owner chat ${ownerChatId} with messageId=${targetMessageId} found in inbox.jsonl.`);
+      const err = new Error(`No verified private non-bot inbound DM authored by owner userId=${ownerChatId} with messageId=${targetMessageId} found in inbox.jsonl.`);
       err.code = "OWNER_DM_EVENT_NOT_FOUND";
       throw err;
     }
@@ -4821,12 +4845,31 @@ function verifyOwnerConsentEvent(config, currentOptIn, options = {}, nowMs = Dat
       err.code = "OWNER_DM_EXPLICIT_COMMAND_REQUIRED";
       throw err;
     }
+    // Strictly require Telegram's own message.date timestamp (never fall back to local receive time ts).
+    let telegramMs = Number.NaN;
+    if (Number.isFinite(Number(matched.telegramDate)) && Number(matched.telegramDate) > 0) {
+      telegramMs = Number(matched.telegramDate) * 1000;
+    } else if (typeof matched.telegramDateIso === "string" && matched.telegramDateIso.trim()) {
+      telegramMs = Date.parse(matched.telegramDateIso);
+    }
+    if (!Number.isFinite(telegramMs) || telegramMs <= 0) {
+      const err = new Error("Owner DM consent event is missing Telegram's own message.date timestamp (local receive ts is not accepted).");
+      err.code = "OWNER_DM_TELEGRAM_TIMESTAMP_REQUIRED";
+      throw err;
+    }
     const maxAgeMs = Math.max(1000, Number(options.maxAgeMs || DEFAULT_OWNER_DM_CONSENT_MAX_AGE_MS));
-    const eventMs = matched.ts ? Date.parse(matched.ts) : Number.NaN;
-    if (!Number.isFinite(eventMs) || eventMs > nowMs + 60_000 || (nowMs - eventMs) > maxAgeMs) {
-      const err = new Error("Owner DM consent event is expired or has an invalid timestamp.");
+    if (telegramMs > nowMs + 60_000 || (nowMs - telegramMs) > maxAgeMs) {
+      const err = new Error("Owner DM consent event Telegram timestamp is expired or invalid.");
       err.code = "OWNER_DM_EVENT_EXPIRED";
       throw err;
+    }
+    if (currentOptIn.revokedAt) {
+      const revokedMs = Date.parse(currentOptIn.revokedAt);
+      if (Number.isFinite(revokedMs) && telegramMs <= revokedMs) {
+        const err = new Error("Owner DM consent command was sent before or at the latest revocation timestamp and cannot re-enable status DMs.");
+        err.code = "OWNER_DM_EVENT_BEFORE_REVOCATION";
+        throw err;
+      }
     }
     return {
       kind: "verified_owner_dm",
@@ -4835,8 +4878,9 @@ function verifyOwnerConsentEvent(config, currentOptIn, options = {}, nowMs = Dat
       verifiedEvent: {
         kind: "verified_owner_dm",
         chatId: ownerChatId,
+        userId: ownerChatId,
         messageId: targetMessageId,
-        eventTs: matched.ts
+        telegramDateIso: new Date(telegramMs).toISOString()
       }
     };
   }

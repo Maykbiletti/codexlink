@@ -284,7 +284,14 @@ test("editMessage enforces allowlist, private-DM-to-group guard, updates in plac
   );
   assert.equal(mock.requests.length, 1);
 
-  // Private-DM active/pending origin MUST block editing a group message even when an older group entry exists in queue/pendingReplies
+  // 1. Group edit without any server-side originating conversation MUST fail closed (EDIT_ORIGIN_MISSING)
+  await assert.rejects(
+    editMessage("7001", "orphan group edit", { chatId: "-1001234567890" }),
+    (err) => err?.code === "EDIT_ORIGIN_MISSING"
+  );
+  assert.equal(mock.requests.length, 1);
+
+  // 2. Active private-DM origin MUST block group edit EVEN IF caller tries to spoof originChatId as the group!
   writeFileSync(join(stateDir, "state.json"), JSON.stringify({
     lastInbound: { chatId: "-1001234567890", chatType: "supergroup", messageId: "7001", ts: new Date().toISOString() },
     queue: [
@@ -300,12 +307,16 @@ test("editMessage enforces allowlist, private-DM-to-group guard, updates in plac
     /Refusing to send private DM context/i
   );
   await assert.rejects(
+    editMessage("7001", "spoofed origin attempt", { chatId: "-1001234567890", originChatId: "-1001234567890", originMessageId: "7001" }),
+    /Refusing to send private DM context/i
+  );
+  await assert.rejects(
     editMessage("7001", "half confirmed", { chatId: "-1001234567890", allowPrivateToGroup: true }),
     /Refusing to send private DM context/i
   );
   assert.equal(mock.requests.length, 1);
 
-  // Explicit double confirmation allows editing the group message
+  // 3. Explicit double confirmation allows editing the group message
   const confirmedGroupEdit = await editMessage("7001", "Freigegebenes Gruppen-Update", {
     chatId: "-1001234567890",
     allowPrivateToGroup: true,
@@ -315,11 +326,29 @@ test("editMessage enforces allowlist, private-DM-to-group guard, updates in plac
   assert.equal(confirmedGroupEdit.chatId, "-1001234567890");
   assert.equal(mock.requests.length, 2);
 
+  // 4. Active group origin allows matching group edit, but rejects contradictory caller origin hint
+  writeFileSync(join(stateDir, "state.json"), JSON.stringify({
+    lastInbound: { chatId: "-1001234567890", chatType: "supergroup", messageId: "7100", ts: new Date().toISOString() },
+    queue: [
+      { chatId: "-1001234567890", chatType: "supergroup", messageId: "7100", status: "submitted", ts: "2026-11-29T06:10:00.000Z" }
+    ],
+    pendingReplies: []
+  }), "utf8");
+  await assert.rejects(
+    editMessage("7001", "contradictory hint", { chatId: "-1001234567890", originChatId: "123456789" }),
+    (err) => err?.code === "EDIT_ORIGIN_CONTRADICTION"
+  );
+  const legitimateGroupEdit = await editMessage("7001", "Normales Gruppen-Update", {
+    chatId: "-1001234567890"
+  });
+  assert.equal(legitimateGroupEdit.ok, true);
+  assert.equal(mock.requests.length, 3);
+
   await assert.rejects(editMessage("abc", "hi", { chatId: "123456789" }), /valid numeric message_id/i);
   await assert.rejects(editMessage("7001", "   ", { chatId: "123456789" }), /cannot be empty/i);
 });
 
-test("DSGVO Art. 7(3) owner-DM consent requires explicit fresh single-use owner event or interactive challenge, rejects senderIsBot and replays", async (t) => {
+test("DSGVO Art. 7(3) owner-DM consent requires owner userId, Telegram message.date strictly after revocation, fresh explicit single-use command, or interactive challenge", async (t) => {
   const mock = await startMockTelegramServer(t, async (req, res) => {
     const body = JSON.parse(req.bodyText || "{}");
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -328,8 +357,11 @@ test("DSGVO Art. 7(3) owner-DM consent requires explicit fresh single-use owner 
 
   const { stateDir } = withTempEnv(t, { BLUN_TELEGRAM_API_BASE_URL: mock.baseUrl });
   const nowMs = Date.parse("2026-11-29T07:00:00.000Z");
-  const freshTs = "2026-11-29T06:58:00.000Z";
-  const staleTs = "2026-11-29T06:00:00.000Z";
+  const freshTgSec = Math.floor(Date.parse("2026-11-29T06:58:00.000Z") / 1000);
+  const staleTgSec = Math.floor(Date.parse("2026-11-29T06:00:00.000Z") / 1000);
+  const beforeRevokeTgSec = Math.floor(Date.parse("2026-11-29T06:59:00.000Z") / 1000);
+  const afterRevokeTgSec = Math.floor(Date.parse("2026-11-29T07:00:05.000Z") / 1000);
+  const freshRecvTs = "2026-11-29T06:59:50.000Z";
 
   assert.equal(ownerDmConsentStatus().enabled, false);
   await assert.rejects(sendOwnerDm("Status"), (err) => err?.code === "OWNER_DM_CONSENT_REQUIRED");
@@ -345,31 +377,27 @@ test("DSGVO Art. 7(3) owner-DM consent requires explicit fresh single-use owner 
   );
   assert.equal(ownerDmConsentStatus().enabled, false);
 
-  // Seed inbox with: group message, senderIsBot message, generic non-command DM, stale DM, and fresh explicit command DM
+  // Seed inbox with: group, senderIsBot, missing userId, wrong userId, missing telegramDate (only local ts), generic text, stale telegramDate, valid fresh DM, and pre-revocation / post-revocation DMs
   writeFileSync(join(stateDir, "inbox.jsonl"), [
-    JSON.stringify({ chatId: "-1001234567890", chatType: "supergroup", messageId: "900", userId: "123456789", senderIsBot: false, ts: freshTs, text: "/owner-dm on" }),
-    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "901", userId: "123456789", senderIsBot: true, ts: freshTs, text: "/owner-dm on" }),
-    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "902", userId: "123456789", senderIsBot: false, ts: freshTs, text: "Hallo, wie läuft es?" }),
-    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "903", userId: "123456789", senderIsBot: false, ts: staleTs, text: "/owner-dm on" }),
-    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "904", userId: "123456789", senderIsBot: false, ts: freshTs, text: "/owner-dm on" })
+    JSON.stringify({ chatId: "-1001234567890", chatType: "supergroup", messageId: "900", userId: "123456789", senderIsBot: false, telegramDate: freshTgSec, ts: freshRecvTs, text: "/owner-dm on" }),
+    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "901", userId: "123456789", senderIsBot: true, telegramDate: freshTgSec, ts: freshRecvTs, text: "/owner-dm on" }),
+    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "9011", userId: "", senderIsBot: false, telegramDate: freshTgSec, ts: freshRecvTs, text: "/owner-dm on" }),
+    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "9012", userId: "555555555", senderIsBot: false, telegramDate: freshTgSec, ts: freshRecvTs, text: "/owner-dm on" }),
+    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "9013", userId: "123456789", senderIsBot: false, ts: freshRecvTs, text: "/owner-dm on" }),
+    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "902", userId: "123456789", senderIsBot: false, telegramDate: freshTgSec, ts: freshRecvTs, text: "Hallo, wie läuft es?" }),
+    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "903", userId: "123456789", senderIsBot: false, telegramDate: staleTgSec, ts: freshRecvTs, text: "/owner-dm on" }),
+    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "904", userId: "123456789", senderIsBot: false, telegramDate: freshTgSec, ts: freshRecvTs, text: "/owner-dm on" }),
+    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "905", userId: "123456789", senderIsBot: false, telegramDate: beforeRevokeTgSec, ts: "2026-11-29T07:00:04.000Z", text: "/owner-dm on" }),
+    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "906", userId: "123456789", senderIsBot: false, telegramDate: afterRevokeTgSec, ts: "2026-11-29T07:00:06.000Z", text: "/owner-dm on" })
   ].join("\n") + "\n", "utf8");
 
-  assert.throws(
-    () => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "900" }, nowMs }),
-    (err) => err?.code === "OWNER_DM_EVENT_NOT_FOUND"
-  );
-  assert.throws(
-    () => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "901" }, nowMs }),
-    (err) => err?.code === "OWNER_DM_EVENT_NOT_FOUND"
-  );
-  assert.throws(
-    () => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "902" }, nowMs }),
-    (err) => err?.code === "OWNER_DM_EXPLICIT_COMMAND_REQUIRED"
-  );
-  assert.throws(
-    () => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "903" }, nowMs }),
-    (err) => err?.code === "OWNER_DM_EVENT_EXPIRED"
-  );
+  assert.throws(() => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "900" }, nowMs }), (err) => err?.code === "OWNER_DM_EVENT_NOT_FOUND");
+  assert.throws(() => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "901" }, nowMs }), (err) => err?.code === "OWNER_DM_EVENT_NOT_FOUND");
+  assert.throws(() => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "9011" }, nowMs }), (err) => err?.code === "OWNER_DM_EVENT_NOT_FOUND");
+  assert.throws(() => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "9012" }, nowMs }), (err) => err?.code === "OWNER_DM_EVENT_NOT_FOUND");
+  assert.throws(() => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "9013" }, nowMs }), (err) => err?.code === "OWNER_DM_TELEGRAM_TIMESTAMP_REQUIRED");
+  assert.throws(() => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "902" }, nowMs }), (err) => err?.code === "OWNER_DM_EXPLICIT_COMMAND_REQUIRED");
+  assert.throws(() => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "903" }, nowMs }), (err) => err?.code === "OWNER_DM_EVENT_EXPIRED");
 
   // Genuine fresh explicit private non-bot owner DM command succeeds and consumes messageId once
   const granted = setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "904" }, nowMs });
@@ -391,7 +419,7 @@ test("DSGVO Art. 7(3) owner-DM consent requires explicit fresh single-use owner 
   assert.equal(sent.messageId, "8001");
   assert.equal(sent.text, "Alles grün für 9.1.700!");
 
-  // Instant revocation increments revision and blocks immediately
+  // Instant revocation at nowMs + 1000 (07:00:01Z) increments revision and blocks immediately
   const revoked = setOwnerDmConsent(false, { source: "test_revoke", nowMs: nowMs + 1000 });
   assert.equal(revoked.enabled, false);
   assert.equal(revoked.revision, 2);
@@ -404,22 +432,32 @@ test("DSGVO Art. 7(3) owner-DM consent requires explicit fresh single-use owner 
     (err) => err?.code === "OWNER_DM_EVENT_ALREADY_CONSUMED"
   );
 
-  // Interactive single-use challenge works once and rejects wrong code or replay
-  const chBad = createLocalOperatorConsentChallenge(nowMs + 3000);
+  // Unconsumed command 905 sent BEFORE revocation (telegramDate 06:59:00Z <= revokedAt 07:00:01Z) MUST fail closed even though local receive ts was later!
   assert.throws(
-    () => setOwnerDmConsent(true, { verification: { kind: "local_operator_cli", challengeId: chBad.challengeId, responseCode: "WRONG" }, nowMs: nowMs + 3100 }),
+    () => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "905" }, nowMs: nowMs + 5000 }),
+    (err) => err?.code === "OWNER_DM_EVENT_BEFORE_REVOCATION"
+  );
+
+  // Unconsumed command 906 sent strictly AFTER revocation (telegramDate 07:00:05Z > revokedAt 07:00:01Z) succeeds cleanly!
+  const reGranted = setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "906" }, nowMs: nowMs + 7000 });
+  assert.equal(reGranted.enabled, true);
+  assert.equal(reGranted.revision, 3);
+
+  // Interactive single-use challenge works once and rejects wrong code or replay
+  const chBad = createLocalOperatorConsentChallenge(nowMs + 8000);
+  assert.throws(
+    () => setOwnerDmConsent(true, { verification: { kind: "local_operator_cli", challengeId: chBad.challengeId, responseCode: "WRONG" }, nowMs: nowMs + 8100 }),
     (err) => err?.code === "OWNER_DM_LOCAL_CHALLENGE_FAILED"
   );
-  const chGood = createLocalOperatorConsentChallenge(nowMs + 4000);
+  const chGood = createLocalOperatorConsentChallenge(nowMs + 9000);
   const cliGranted = setOwnerDmConsent(true, {
     verification: { kind: "local_operator_cli", challengeId: chGood.challengeId, responseCode: chGood.code },
-    nowMs: nowMs + 4100
+    nowMs: nowMs + 9100
   });
   assert.equal(cliGranted.enabled, true);
-  assert.equal(cliGranted.revision, 3);
-  // Challenge cannot be replayed
+  assert.equal(cliGranted.revision, 4);
   assert.throws(
-    () => setOwnerDmConsent(true, { verification: { kind: "local_operator_cli", challengeId: chGood.challengeId, responseCode: chGood.code }, nowMs: nowMs + 4200 }),
+    () => setOwnerDmConsent(true, { verification: { kind: "local_operator_cli", challengeId: chGood.challengeId, responseCode: chGood.code }, nowMs: nowMs + 9200 }),
     (err) => err?.code === "OWNER_DM_LOCAL_CHALLENGE_FAILED"
   );
 
@@ -576,6 +614,7 @@ test("telegramMenuSummary & CLI redact bot token, expose cleanTuiHook, and toggl
     messageId: "777",
     userId: "123456789",
     senderIsBot: false,
+    telegramDate: Math.floor(Date.now() / 1000) - 5,
     ts: new Date().toISOString(),
     text: "/owner-dm on"
   }) + "\n", "utf8");
