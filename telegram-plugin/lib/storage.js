@@ -103,8 +103,11 @@ export function defaultState() {
     lastQueueNoticeAt: null,
     ownerDmOptIn: {
       enabled: false,
+      revision: 0,
       updatedAt: null,
-      source: null
+      revokedAt: null,
+      source: null,
+      verifiedEvent: null
     }
   };
 }

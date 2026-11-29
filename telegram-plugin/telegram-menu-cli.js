@@ -44,7 +44,7 @@ function parseFlags(args) {
       flags.confirmGroupBroadcast = true;
       continue;
     }
-    if (["--chat", "--reply-to", "--thread", "--caption", "--limit", "--kind"].includes(token)) {
+    if (["--chat", "--reply-to", "--thread", "--caption", "--limit", "--kind", "--verified-message-id"].includes(token)) {
       const value = args[i + 1];
       if (value === undefined) {
         throw new Error(`${token} erfordert einen Wert.`);
@@ -153,7 +153,9 @@ async function runInteractiveMenu() {
         }
       } else if (choice === "4") {
         const next = !summary.ownerDmOptIn.enabled;
-        const updated = setOwnerDmConsent(next, { source: "cli_menu" });
+        const updated = setOwnerDmConsent(next, next
+          ? { source: "local_operator_cli", verification: { kind: "local_operator_cli", operatorConfirmed: true } }
+          : { source: "cli_menu_revoke" });
         console.log(updated.enabled
           ? "Proaktive Status-DM ist jetzt AN (jederzeit mit „owner-dm off“ widerrufbar)."
           : "Proaktive Status-DM wurde sofort AUS geschaltet (Widerruf gespeichert).");
@@ -220,7 +222,14 @@ async function main() {
         return;
       }
       if (mode === "on" || mode === "off") {
-        const updated = setOwnerDmConsent(mode === "on", { source: "cli" });
+        const updated = setOwnerDmConsent(
+          mode === "on",
+          mode === "on"
+            ? (flags["verified-message-id"]
+                ? { source: "verified_owner_dm", verification: { kind: "verified_owner_dm", messageId: flags["verified-message-id"] } }
+                : { source: "local_operator_cli", verification: { kind: "local_operator_cli", operatorConfirmed: true } })
+            : { source: "cli_revoke" }
+        );
         console.log(flags.json ? JSON.stringify(updated, null, 2) : `Proaktive Status-DM: ${updated.enabled ? "AN" : "AUS"}`);
         return;
       }
@@ -263,7 +272,9 @@ async function main() {
       }
       const result = await editMessage(messageId, text, {
         chatId: flags.chat || "",
-        plainText: flags.plainText === true
+        plainText: flags.plainText === true,
+        allowPrivateToGroup: flags.allowPrivateToGroup === true,
+        confirmGroupBroadcast: flags.confirmGroupBroadcast === true
       });
       console.log(JSON.stringify(result, null, 2));
       return;

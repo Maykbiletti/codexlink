@@ -14,6 +14,8 @@ import {
 import {
   bridgeStatus,
   editMessage,
+  mergeOwnerDmOptIn,
+  mergeStateSnapshots,
   ownerDmConsentStatus,
   pollOnce,
   sendFile,
@@ -258,14 +260,14 @@ test("sendFile timeout logs uncertain_timeout without blind retry, and blocks pr
   assert.equal(mock.requests.length, 1);
 });
 
-test("editMessage updates in place and rejects invalid message ids or empty text", async (t) => {
+test("editMessage enforces allowlist, private-DM-to-group guard, updates in place, and rejects invalid ids or empty text", async (t) => {
   const mock = await startMockTelegramServer(t, async (req, res) => {
     const body = JSON.parse(req.bodyText || "{}");
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, result: { message_id: body.message_id, text: body.text } }));
   });
 
-  withTempEnv(t, { BLUN_TELEGRAM_API_BASE_URL: mock.baseUrl });
+  const { stateDir } = withTempEnv(t, { BLUN_TELEGRAM_API_BASE_URL: mock.baseUrl });
   const edited = await editMessage("7001", "**Aktualisierter** Stand mit Umlaut: geprüft", {
     chatId: "123456789",
     plainText: true
@@ -274,22 +276,87 @@ test("editMessage updates in place and rejects invalid message ids or empty text
   assert.equal(edited.messageId, "7001");
   assert.equal(edited.text, "Aktualisierter Stand mit Umlaut: geprüft");
 
+  // Non-allowlisted chat must fail closed without hitting Telegram API
+  await assert.rejects(
+    editMessage("7001", "hi", { chatId: "999999999" }),
+    (err) => err?.code === "EDIT_TARGET_CHAT_NOT_ALLOWED"
+  );
+  assert.equal(mock.requests.length, 1);
+
+  // Private-DM latest inbound context -> editing a group message must fail closed without double confirmation
+  writeFileSync(join(stateDir, "state.json"), JSON.stringify({
+    lastInbound: { chatId: "123456789", chatType: "private", messageId: "51", ts: new Date().toISOString() },
+    queue: [],
+    pendingReplies: []
+  }), "utf8");
+  await assert.rejects(
+    editMessage("7001", "leak attempt", { chatId: "-1001234567890" }),
+    /Refusing to send private DM context/i
+  );
+  await assert.rejects(
+    editMessage("7001", "half confirmed", { chatId: "-1001234567890", allowPrivateToGroup: true }),
+    /Refusing to send private DM context/i
+  );
+  assert.equal(mock.requests.length, 1);
+
+  // Explicit double confirmation allows editing the group message
+  const confirmedGroupEdit = await editMessage("7001", "Freigegebenes Gruppen-Update", {
+    chatId: "-1001234567890",
+    allowPrivateToGroup: true,
+    confirmGroupBroadcast: true
+  });
+  assert.equal(confirmedGroupEdit.ok, true);
+  assert.equal(confirmedGroupEdit.chatId, "-1001234567890");
+  assert.equal(mock.requests.length, 2);
+
   await assert.rejects(editMessage("abc", "hi", { chatId: "123456789" }), /valid numeric message_id/i);
   await assert.rejects(editMessage("7001", "   ", { chatId: "123456789" }), /cannot be empty/i);
 });
 
-test("DSGVO Art. 7(3) owner-DM consent defaults off, enforces private allowlist, allows plain DM on opt-in, and revokes instantly", async (t) => {
+test("DSGVO Art. 7(3) owner-DM consent requires verified owner event, blocks agent self-opt-in, and revokes instantly", async (t) => {
   const mock = await startMockTelegramServer(t, async (req, res) => {
     const body = JSON.parse(req.bodyText || "{}");
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, result: { message_id: 8001, text: body.text } }));
   });
 
-  withTempEnv(t, { BLUN_TELEGRAM_API_BASE_URL: mock.baseUrl });
+  const { stateDir } = withTempEnv(t, { BLUN_TELEGRAM_API_BASE_URL: mock.baseUrl });
   assert.equal(ownerDmConsentStatus().enabled, false);
   await assert.rejects(sendOwnerDm("Status"), (err) => err?.code === "OWNER_DM_CONSENT_REQUIRED");
 
-  setOwnerDmConsent(true, { source: "test_owner" });
+  // Unverified opt-in (e.g. from an agent tool) must fail closed
+  assert.throws(
+    () => setOwnerDmConsent(true, { source: "mcp_menu" }),
+    (err) => err?.code === "OWNER_DM_VERIFIED_EVENT_REQUIRED"
+  );
+  assert.equal(ownerDmConsentStatus().enabled, false);
+
+  // Forged / non-existent / group / bot inbox events must all fail closed
+  writeFileSync(join(stateDir, "inbox.jsonl"), [
+    JSON.stringify({ chatId: "-1001234567890", chatType: "supergroup", messageId: "900", isBot: false, ts: "2026-11-29T06:00:00.000Z" }),
+    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "901", isBot: true, ts: "2026-11-29T06:01:00.000Z" }),
+    JSON.stringify({ chatId: "123456789", chatType: "private", messageId: "902", isBot: false, ts: "2026-11-29T06:02:00.000Z", text: "Bitte Status-DM einschalten" })
+  ].join("\n") + "\n", "utf8");
+
+  assert.throws(
+    () => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "900" } }),
+    (err) => err?.code === "OWNER_DM_EVENT_NOT_FOUND"
+  );
+  assert.throws(
+    () => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "901" } }),
+    (err) => err?.code === "OWNER_DM_EVENT_NOT_FOUND"
+  );
+  assert.throws(
+    () => setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "9999" } }),
+    (err) => err?.code === "OWNER_DM_EVENT_NOT_FOUND"
+  );
+
+  // Genuine private non-bot owner DM event succeeds and binds event metadata
+  const granted = setOwnerDmConsent(true, { verification: { kind: "verified_owner_dm", messageId: "902" } });
+  assert.equal(granted.enabled, true);
+  assert.equal(granted.revision, 1);
+  assert.equal(granted.source, "verified_owner_dm");
+  assert.equal(granted.verifiedEvent.messageId, "902");
   assert.equal(ownerDmConsentStatus().enabled, true);
 
   // Refuse group chat id as owner target
@@ -304,9 +371,67 @@ test("DSGVO Art. 7(3) owner-DM consent defaults off, enforces private allowlist,
   assert.equal(sent.messageId, "8001");
   assert.equal(sent.text, "Alles grün für 9.1.699!");
 
-  // Instant revocation blocks immediately
-  setOwnerDmConsent(false, { source: "test_revoke" });
+  // Instant revocation increments revision and blocks immediately
+  const revoked = setOwnerDmConsent(false, { source: "test_revoke" });
+  assert.equal(revoked.enabled, false);
+  assert.equal(revoked.revision, 2);
+  assert.ok(revoked.revokedAt);
   await assert.rejects(sendOwnerDm("Noch was"), (err) => err?.code === "OWNER_DM_CONSENT_REQUIRED");
+
+  // Verify MCP server source does NOT expose owner_dm_on in enum and rejects it fail-closed
+  const serverSrc = readFileSync(resolve(import.meta.dirname, "..", "telegram-plugin", "server.js"), "utf8");
+  assert.match(serverSrc, /enum:\s*\["status",\s*"allowlist",\s*"recent_receipts",\s*"owner_dm_off"\]/);
+  assert.match(serverSrc, /OWNER_DM_AGENT_OPT_IN_FORBIDDEN/);
+});
+
+test("stale state snapshots can never overwrite a newer owner-DM revocation", async (t) => {
+  const { stateDir } = withTempEnv(t);
+  const granted = setOwnerDmConsent(true, {
+    verification: { kind: "local_operator_cli", operatorConfirmed: true }
+  });
+  assert.equal(granted.enabled, true);
+  assert.equal(granted.revision, 1);
+
+  // Simulate another sidecar holding an older in-memory copy from before revocation
+  const staleSnapshot = JSON.parse(readFileSync(join(stateDir, "state.json"), "utf8"));
+  assert.equal(staleSnapshot.ownerDmOptIn.enabled, true);
+  assert.equal(staleSnapshot.ownerDmOptIn.revision, 1);
+
+  // Operator revokes consent (revision 2 on disk)
+  const revoked = setOwnerDmConsent(false, { source: "operator_revoke" });
+  assert.equal(revoked.enabled, false);
+  assert.equal(revoked.revision, 2);
+  const diskAfterRevoke = JSON.parse(readFileSync(join(stateDir, "state.json"), "utf8"));
+
+  // Merging stale incoming snapshot onto disk must preserve revocation
+  const merged = mergeStateSnapshots(diskAfterRevoke, staleSnapshot);
+  assert.equal(merged.ownerDmOptIn.enabled, false);
+  assert.equal(merged.ownerDmOptIn.revision, 2);
+
+  // Equal revision + equal timestamp tie must fail closed (enabled: false wins)
+  const ts = "2026-11-29T06:30:00.000Z";
+  assert.equal(
+    mergeOwnerDmOptIn(
+      { enabled: false, revision: 3, updatedAt: ts, revokedAt: ts },
+      { enabled: true, revision: 3, updatedAt: ts }
+    ).enabled,
+    false
+  );
+  assert.equal(
+    mergeOwnerDmOptIn(
+      { enabled: true, revision: 3, updatedAt: ts },
+      { enabled: false, revision: 3, updatedAt: ts, revokedAt: ts }
+    ).enabled,
+    false
+  );
+
+  // Newer explicit re-opt-in (revision 3 > 2) is allowed when verified
+  const reGranted = mergeOwnerDmOptIn(
+    diskAfterRevoke.ownerDmOptIn,
+    { enabled: true, revision: 3, updatedAt: "2026-11-29T06:40:00.000Z", source: "verified_owner_dm" }
+  );
+  assert.equal(reGranted.enabled, true);
+  assert.equal(reGranted.revision, 3);
 });
 
 test("pollOnce stages inbound voice, audio, and static sticker attachments with SHA-256 hashes", async (t) => {

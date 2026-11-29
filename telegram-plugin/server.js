@@ -129,21 +129,23 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "bridge_edit_message",
-      description: "Edit a previously sent bot Telegram message in place (for progress updates without chat spam).",
+      description: "Edit a previously sent bot Telegram message in place (enforces allowlist and private-DM-to-group guard).",
       inputSchema: {
         type: "object",
         properties: {
           message_id: { type: "string", description: "Numeric Telegram message id to edit." },
           text: { type: "string", description: "Updated message text (max 4096 characters)." },
           chat_id: { type: "string", description: "Optional target chat id override." },
-          plain_text: { type: "boolean", description: "Optional clean plain-text formatting." }
+          plain_text: { type: "boolean", description: "Optional clean plain-text formatting." },
+          allow_private_to_group: { type: "boolean", description: "First confirmation when editing a group message from private-DM context." },
+          confirm_group_broadcast: { type: "boolean", description: "Second confirmation when editing a group message from private-DM context." }
         },
         required: ["message_id", "text"]
       }
     },
     {
       name: "bridge_send_owner_dm",
-      description: "Send a proactive plain-text status DM to the configured owner chat (requires explicit DSGVO Art. 7 owner-DM opt-in and allowlisted private BLUN_TELEGRAM_OWNER_CHAT_ID).",
+      description: "Send a proactive plain-text status DM to the configured owner chat (requires explicit DSGVO Art. 7 owner-DM opt-in bound to a verified owner event and allowlisted private BLUN_TELEGRAM_OWNER_CHAT_ID).",
       inputSchema: {
         type: "object",
         properties: {
@@ -156,14 +158,14 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "bridge_telegram_menu",
-      description: "Power the interactive /telegram menu: redacted status, allowlist view, delivery receipts, and DSGVO Art. 7(3) owner-DM opt-in/revocation.",
+      description: "Power the interactive /telegram menu: redacted status, allowlist view, delivery receipts, and instant DSGVO Art. 7(3) owner-DM revocation (opt-in cannot be self-granted by agent tool calls).",
       inputSchema: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["status", "allowlist", "recent_receipts", "owner_dm_on", "owner_dm_off"],
-            description: "Menu action to execute."
+            enum: ["status", "allowlist", "recent_receipts", "owner_dm_off"],
+            description: "Menu action to execute (agent tools may inspect or revoke owner DMs, never self-enable them)."
           },
           limit: { type: "number", description: "Optional receipt limit (default 5, max 50)." }
         }
@@ -234,7 +236,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return textResult(
         await editMessage(String(args.message_id || ""), String(args.text || ""), {
           chatId: args.chat_id || "",
-          plainText: args.plain_text === true
+          plainText: args.plain_text === true,
+          allowPrivateToGroup: args.allow_private_to_group === true,
+          confirmGroupBroadcast: args.confirm_group_broadcast === true
         })
       );
     case "bridge_send_owner_dm":
@@ -247,10 +251,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     case "bridge_telegram_menu": {
       const action = String(args.action || "status").trim().toLowerCase();
       if (action === "owner_dm_on") {
-        return textResult({ ok: true, ownerDmOptIn: setOwnerDmConsent(true, { source: "mcp_menu" }) });
+        const err = new Error("Agent MCP tools cannot self-enable proactive owner DMs; opt-in requires a verified owner DM event or local operator CLI (blun-codex telegram owner-dm on).");
+        err.code = "OWNER_DM_AGENT_OPT_IN_FORBIDDEN";
+        throw err;
       }
       if (action === "owner_dm_off") {
-        return textResult({ ok: true, ownerDmOptIn: setOwnerDmConsent(false, { source: "mcp_menu" }) });
+        return textResult({ ok: true, ownerDmOptIn: setOwnerDmConsent(false, { source: "mcp_menu_revoke" }) });
       }
       const summary = telegramMenuSummary({ receiptLimit: Number(args.limit || 5) });
       if (action === "allowlist") {

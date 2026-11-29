@@ -1726,7 +1726,55 @@ function markMatchingDeliveryStateInPlace(state, source, updates) {
   return changed;
 }
 
-function mergeStateSnapshots(currentState, incomingState) {
+function normalizeOwnerDmOptIn(raw) {
+  if (!raw || typeof raw !== "object") {
+    return {
+      enabled: false,
+      revision: 0,
+      updatedAt: null,
+      revokedAt: null,
+      source: null,
+      verifiedEvent: null
+    };
+  }
+  const revision = Number.isSafeInteger(Number(raw.revision)) && Number(raw.revision) >= 0
+    ? Number(raw.revision)
+    : (raw.updatedAt ? 1 : 0);
+  return {
+    enabled: raw.enabled === true,
+    revision,
+    updatedAt: raw.updatedAt || null,
+    revokedAt: raw.revokedAt || null,
+    source: raw.source || null,
+    verifiedEvent: raw.verifiedEvent && typeof raw.verifiedEvent === "object" ? { ...raw.verifiedEvent } : null
+  };
+}
+
+export function mergeOwnerDmOptIn(currentRaw, incomingRaw) {
+  const current = normalizeOwnerDmOptIn(currentRaw);
+  const incoming = normalizeOwnerDmOptIn(incomingRaw);
+  if (incoming.revision > current.revision) {
+    return incoming;
+  }
+  if (current.revision > incoming.revision) {
+    return current;
+  }
+  const curMs = current.updatedAt ? Date.parse(current.updatedAt) : -1;
+  const incMs = incoming.updatedAt ? Date.parse(incoming.updatedAt) : -1;
+  if (Number.isFinite(incMs) && Number.isFinite(curMs) && incMs !== curMs) {
+    return incMs > curMs ? incoming : current;
+  }
+  // Tie or ambiguous timestamps: fail-closed revocation (enabled: false) always wins.
+  if (current.enabled === false) {
+    return current;
+  }
+  if (incoming.enabled === false) {
+    return incoming;
+  }
+  return current;
+}
+
+export function mergeStateSnapshots(currentState, incomingState) {
   const merged = {
     ...currentState,
     ...incomingState
@@ -1752,6 +1800,7 @@ function mergeStateSnapshots(currentState, incomingState) {
   merged.lastPollAt = pickIsoLater(currentState.lastPollAt, incomingState.lastPollAt);
   merged.lastInjectAt = pickIsoLater(currentState.lastInjectAt, incomingState.lastInjectAt);
   merged.currentThreadId = incomingState.currentThreadId || currentState.currentThreadId || "";
+  merged.ownerDmOptIn = mergeOwnerDmOptIn(currentState.ownerDmOptIn, incomingState.ownerDmOptIn);
   return merged;
 }
 
@@ -4552,6 +4601,14 @@ export async function editMessage(messageId, text, options = {}) {
   if (!chatId) {
     throw new Error("No chat id available for Telegram edit.");
   }
+  if (config.allowedChatIds.length > 0 && !config.allowedChatIds.includes(chatId)) {
+    const err = new Error(`Refusing to edit Telegram message in non-allowlisted chat ${chatId}.`);
+    err.code = "EDIT_TARGET_CHAT_NOT_ALLOWED";
+    throw err;
+  }
+  const contextEntry = findMatchingContextEntry(state, chatId, String(messageId || "").trim(), "");
+  assertNoPrivateDmGroupLeak(config, state, { ...options, chatId }, contextEntry);
+
   const rawText = String(text || "").trim();
   const usePlainText = options.plainText === true || (options.plainText !== false && config.plainTextMode === true);
   const finalText = usePlainText ? formatPlainTelegramText(rawText) : rawText;
@@ -4582,30 +4639,135 @@ export async function editMessage(messageId, text, options = {}) {
   };
 }
 
+function verifyOwnerConsentEvent(config, options = {}) {
+  const verification = options.verification && typeof options.verification === "object"
+    ? options.verification
+    : null;
+  if (!verification) {
+    const err = new Error("Enabling proactive owner DMs requires a verified owner event (verified_owner_dm from inbox.jsonl or local_operator_cli).");
+    err.code = "OWNER_DM_VERIFIED_EVENT_REQUIRED";
+    throw err;
+  }
+
+  const kind = String(verification.kind || "").trim();
+  if (kind === "local_operator_cli") {
+    if (verification.operatorConfirmed !== true) {
+      const err = new Error("Local operator confirmation flag is required to enable proactive owner DMs.");
+      err.code = "OWNER_DM_VERIFIED_EVENT_REQUIRED";
+      throw err;
+    }
+    return {
+      kind: "local_operator_cli",
+      source: "local_operator_cli",
+      verifiedEvent: {
+        kind: "local_operator_cli",
+        confirmedAt: nowIso()
+      }
+    };
+  }
+
+  if (kind === "verified_owner_dm") {
+    const ownerChatId = String(config.ownerChatId || "").trim();
+    if (!ownerChatId || ownerChatId.startsWith("-")) {
+      const err = new Error("A private BLUN_TELEGRAM_OWNER_CHAT_ID must be configured to verify an owner DM consent event.");
+      err.code = "OWNER_CHAT_ID_MISSING";
+      throw err;
+    }
+    if (config.allowedChatIds.length > 0 && !config.allowedChatIds.includes(ownerChatId)) {
+      const err = new Error(`Owner chat id ${ownerChatId} is not allowlisted.`);
+      err.code = "OWNER_CHAT_ID_NOT_ALLOWED";
+      throw err;
+    }
+    const targetMessageId = String(verification.messageId || "").trim();
+    if (!/^\d+$/.test(targetMessageId)) {
+      const err = new Error("A numeric inbound owner DM messageId is required for verified_owner_dm consent.");
+      err.code = "OWNER_DM_VERIFIED_EVENT_REQUIRED";
+      throw err;
+    }
+    if (!existsSync(config.paths.inboxFile)) {
+      const err = new Error("Inbound inbox.jsonl not found; cannot verify owner DM consent event.");
+      err.code = "OWNER_DM_EVENT_NOT_FOUND";
+      throw err;
+    }
+    const lines = readFileSync(config.paths.inboxFile, "utf8").split(/\r?\n/).filter(Boolean);
+    let matched = null;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try {
+        const entry = JSON.parse(lines[i]);
+        if (
+          String(entry?.chatId || "").trim() === ownerChatId
+          && String(entry?.messageId || "").trim() === targetMessageId
+          && String(entry?.chatType || "").trim().toLowerCase() === "private"
+          && entry?.isBot !== true
+        ) {
+          matched = entry;
+          break;
+        }
+      } catch {
+        // Ignore malformed inbox lines defensively.
+      }
+    }
+    if (!matched) {
+      const err = new Error(`No verified private inbound DM from owner chat ${ownerChatId} with messageId=${targetMessageId} found in inbox.jsonl.`);
+      err.code = "OWNER_DM_EVENT_NOT_FOUND";
+      throw err;
+    }
+    return {
+      kind: "verified_owner_dm",
+      source: "verified_owner_dm",
+      verifiedEvent: {
+        kind: "verified_owner_dm",
+        chatId: ownerChatId,
+        messageId: targetMessageId,
+        eventTs: matched.ts || null
+      }
+    };
+  }
+
+  const err = new Error(`Unsupported owner DM consent verification kind: ${kind || "(empty)"}`);
+  err.code = "OWNER_DM_VERIFIED_EVENT_REQUIRED";
+  throw err;
+}
+
 export function ownerDmConsentStatus() {
   const config = loadConfig();
   const state = loadState(config);
-  const consent = state.ownerDmOptIn && typeof state.ownerDmOptIn === "object"
-    ? state.ownerDmOptIn
-    : { enabled: false, updatedAt: null, source: null };
-  return {
-    enabled: consent.enabled === true,
-    updatedAt: consent.updatedAt || null,
-    source: consent.source || null
-  };
+  return normalizeOwnerDmOptIn(state.ownerDmOptIn);
 }
 
 export function setOwnerDmConsent(enabled, options = {}) {
   const config = loadConfig();
   const state = loadState(config);
-  const next = {
-    enabled: enabled === true,
-    updatedAt: nowIso(),
-    source: String(options.source || "manual")
-  };
+  const current = normalizeOwnerDmOptIn(state.ownerDmOptIn);
+  const ts = nowIso();
+  const nextRevision = current.revision + 1;
+
+  let next;
+  if (enabled === true) {
+    const verified = verifyOwnerConsentEvent(config, options);
+    next = {
+      enabled: true,
+      revision: nextRevision,
+      updatedAt: ts,
+      revokedAt: current.revokedAt,
+      source: verified.source,
+      verifiedEvent: verified.verifiedEvent
+    };
+  } else {
+    // Immediate revocation (DSGVO Art. 7(3)) always succeeds without friction.
+    next = {
+      enabled: false,
+      revision: nextRevision,
+      updatedAt: ts,
+      revokedAt: ts,
+      source: String(options.source || "revocation"),
+      verifiedEvent: null
+    };
+  }
+
   state.ownerDmOptIn = next;
   saveStateForConfig(config, state);
-  appendLog(config.paths.activityFile, `OWNER_DM_CONSENT enabled=${next.enabled ? 1 : 0} source=${next.source}`);
+  appendLog(config.paths.activityFile, `OWNER_DM_CONSENT enabled=${next.enabled ? 1 : 0} rev=${next.revision} source=${next.source}`);
   return next;
 }
 
@@ -4696,13 +4858,7 @@ export function telegramMenuSummary(options = {}) {
       // Skip malformed line defensively.
     }
   }
-  const consent = state.ownerDmOptIn && typeof state.ownerDmOptIn === "object"
-    ? {
-        enabled: state.ownerDmOptIn.enabled === true,
-        updatedAt: state.ownerDmOptIn.updatedAt || null,
-        source: state.ownerDmOptIn.source || null
-      }
-    : { enabled: false, updatedAt: null, source: null };
+  const consent = normalizeOwnerDmOptIn(state.ownerDmOptIn);
 
   return {
     ok: true,

@@ -29,8 +29,8 @@ When the user invokes `/telegram` (optionally with a subcommand), handle it dire
 - **`/telegram edit <message_id> <text>`**
   Call `bridge_edit_message` with `message_id` and `text` to update an existing message in place instead of posting duplicate updates.
 
-- **`/telegram owner-dm on` / `/telegram owner-dm off` / `/telegram owner-dm send <text>`**
-  Call `bridge_telegram_menu` with `{ "action": "owner_dm_on" }` or `{ "action": "owner_dm_off" }` to toggle proactive owner DMs (only enable after explicit owner confirmation; `off` revokes consent immediately per DSGVO Art. 7 Abs. 3). When enabled, use `bridge_send_owner_dm` to send short plain-text owner updates without raw Markdown.
+- **`/telegram owner-dm off` / `/telegram owner-dm send <text>`**
+  Call `bridge_telegram_menu` with `{ "action": "owner_dm_off" }` to revoke proactive owner DMs immediately (DSGVO Art. 7 Abs. 3). Agent MCP tools can **never** self-enable `owner_dm_on` — opt-in must come from a verified private owner DM event (`inbox.jsonl`) or the local operator CLI (`blun-codex telegram owner-dm on`). When enabled, use `bridge_send_owner_dm` to send short plain-text owner updates without raw Markdown.
 
 - **`/telegram receipts`**
   Call `bridge_telegram_menu` with `{ "action": "recent_receipts" }` and summarize the recent delivery receipts (status `confirmed` vs. `uncertain_timeout`).
