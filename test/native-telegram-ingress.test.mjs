@@ -129,3 +129,35 @@ test("missing authorization fails closed instead of silently consuming an update
   }), { code: "TELEGRAM_INGRESS_AUTHORIZATION_UNCONFIRMED" });
   assert.equal(commits, 0);
 });
+
+test("only transport errors back off under the same lease and a success resets the delay", async t => {
+  const { codexHome } = fixture(t);
+  const stages = ["transport", "timeout", "ok", "transport", "conflict"];
+  const delays = [];
+  const offsets = [];
+  let deadline;
+  await assert.rejects(runNativeTelegramIngress({ codexHome, token, bindings, readOffset: () => 6,
+    authorize: () => false, commitUpdate: () => assert.fail("no update can commit"),
+    deadline: () => (deadline = new AbortController()).signal,
+    fetcher: async (_target, request) => {
+      offsets.push(JSON.parse(request.body).offset);
+      switch (stages.shift()) {
+        case "ok": return success([]);
+        case "timeout": deadline.abort(); throw new Error("must not log transport internals");
+        case "transport": throw new Error("must not log transport internals");
+        case "conflict": return { status: 409 };
+        default: assert.fail("no restart after conflict");
+      }
+    }
+  }, { wait: (ms) => { delays.push(ms); } }), { code: "TELEGRAM_POLLER_CONFLICT" });
+  assert.deepEqual(delays, [1000, 2000, 1000]);
+  assert.deepEqual(offsets, [6, 6, 6, 6, 6]);
+});
+
+test("a rate limit with a non-JSON body is still a hard stop, not a transport retry", async t => {
+  const { codexHome } = fixture(t);
+  await assert.rejects(runNativeTelegramIngress({ codexHome, token, bindings, readOffset: () => 6,
+    authorize: () => false, commitUpdate: () => assert.fail("no update can commit"),
+    fetcher: async () => new Response("Bad response", { status: 429 })
+  }, { wait: () => assert.fail("unparseable 429 must not retry") }), { code: "TELEGRAM_POLL_RATE_LIMITED" });
+});

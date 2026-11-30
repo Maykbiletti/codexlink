@@ -26,14 +26,14 @@ async function buildEntry(update, authorize, router) {
 export async function runNativeTelegramIngress({
   codexHome, token, signal, fetcher, deadline, bindings, retiredSessionIds,
   readOffset, authorize, commitUpdate
-}, { wait = (ms, signal) => sleep(ms, undefined, { signal }) } = {}) {
-  if ([readOffset, authorize, commitUpdate, wait].some(fn => typeof fn !== "function")) {
+}, { wait = (ms, signal) => sleep(ms, undefined, { signal }), closeStore = () => {} } = {}) {
+  if ([readOffset, authorize, commitUpdate, wait, closeStore].some(fn => typeof fn !== "function")) {
     throw fail("TELEGRAM_INGRESS_HOST_INVALID");
   }
   const router = createNativeTelegramRouter(bindings, { retiredSessionIds });
   if (signal?.aborted) return;
 
-  await withNativeTelegramPoller({ codexHome, token, signal, fetcher, deadline }, async poll => {
+  const consume = async poll => {
     let offset;
     try {
       offset = await readOffset();
@@ -41,21 +41,31 @@ export async function runNativeTelegramIngress({
       throw fail("TELEGRAM_INGRESS_OFFSET_READ_FAILED");
     }
     if (!Number.isSafeInteger(offset) || offset < 0) throw fail("TELEGRAM_INGRESS_OFFSET_INVALID");
+    let transportBackoffMs = 1000;
     while (!signal?.aborted) {
       let updates;
       try {
         updates = await poll(offset);
       } catch (error) {
         if (signal?.aborted && error.code === "TELEGRAM_POLLER_CLOSED") return;
-        if (error.code !== "TELEGRAM_POLL_RATE_LIMITED" || error.retryAfter === undefined) throw error;
+        let delayMs;
+        if (error.code === "TELEGRAM_POLL_RATE_LIMITED" && error.retryAfter !== undefined) {
+          delayMs = error.retryAfter * 1000;
+        } else if (error.code === "TELEGRAM_POLL_TIMEOUT" || error.code === "TELEGRAM_POLL_TRANSPORT_FAILED") {
+          delayMs = transportBackoffMs;
+          transportBackoffMs = Math.min(transportBackoffMs * 2, 25000);
+        } else {
+          throw error;
+        }
         try {
-          await wait(error.retryAfter * 1000, signal);
+          await wait(delayMs, signal);
         } catch {
           if (signal?.aborted) return;
           throw fail("TELEGRAM_INGRESS_WAIT_FAILED");
         }
         continue;
       }
+      transportBackoffMs = 1000;
 
       for (const update of updates) {
         if (signal?.aborted) return;
@@ -73,5 +83,6 @@ export async function runNativeTelegramIngress({
         offset = persisted;
       }
     }
-  });
+  };
+  await withNativeTelegramPoller({ codexHome, token, signal, fetcher, deadline }, poll => consume(poll).finally(closeStore));
 }

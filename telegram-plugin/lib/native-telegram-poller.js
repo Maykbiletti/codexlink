@@ -62,6 +62,7 @@ async function requestUpdates({ token, offset, shutdown, deadline, fetcher }) {
   const cancel = () => transport.abort();
   let response;
   let payload;
+  let invalidBody = false;
   try {
     for (const signal of [shutdown, timeout]) {
       if (signal.aborted) cancel();
@@ -75,8 +76,16 @@ async function requestUpdates({ token, offset, shutdown, deadline, fetcher }) {
       body: JSON.stringify({ offset, timeout: pollSeconds, limit: 100, allowed_updates: ["message"] }),
       signal: transport.signal
     });
-    if (response.status !== 401 && response.status !== 409) payload = await response.json();
+    if (response.status !== 401 && response.status !== 409) {
+      try {
+        payload = await response.json();
+      } catch (error) {
+        if (response.status !== 429 && !(error instanceof SyntaxError)) throw error;
+        invalidBody = true;
+      }
+    }
     transport.signal.throwIfAborted();
+    if (response.status === 401 || response.status === 409) cancel();
   } catch {
     if (shutdown.aborted) throw fail("TELEGRAM_POLLER_CLOSED");
     if (timeout.aborted) throw fail("TELEGRAM_POLL_TIMEOUT");
@@ -94,6 +103,7 @@ async function requestUpdates({ token, offset, shutdown, deadline, fetcher }) {
     if (Number.isSafeInteger(seconds) && seconds > 0 && seconds <= maxRetrySeconds) error.retryAfter = seconds;
     throw error;
   }
+  if (invalidBody) throw fail("TELEGRAM_POLL_RESULT_INVALID");
   if (!response.ok || payload?.ok !== true) throw fail("TELEGRAM_POLL_REJECTED");
   if (!Array.isArray(payload.result) || payload.result.some((update, index, entries) =>
     !Number.isSafeInteger(update?.update_id) || update.update_id < offset || update.update_id === Number.MAX_SAFE_INTEGER ||
