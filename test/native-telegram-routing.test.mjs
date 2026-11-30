@@ -44,6 +44,18 @@ test("missing, conflicting or unbound routes never use a shared fallback", () =>
   assert.equal(router.resolve(update({ id: -34, type: "supergroup", is_forum: "true" })).reason, "unsupported-message");
 });
 
+test("channel direct messages and malformed direct-message flags have no group fallback", () => {
+  const router = routing.createNativeTelegramRouter(bind);
+  const chat = groupReply().chat;
+  for (const message of [
+    update({ ...chat, is_direct_messages: true }),
+    update({ ...chat, is_direct_messages: "false" }),
+    update({ ...chat, is_direct_messages: false }, { direct_messages_topic: { topic_id: 17 } }),
+    update({ ...chat, is_direct_messages: false }, { direct_messages_topic: null })
+  ]) assert.equal(router.resolve(message).reason, "unsupported-message");
+  assert.equal(router.resolve(update({ ...chat, is_direct_messages: false })).route.sessionId, groupSession);
+});
+
 test("no session can serve two scopes or reuse a retired mixed session", () => {
   const make = extra => () => routing.createNativeTelegramRouter([...bind, extra], { retiredSessionIds: [oldSession] });
   assert.throws(make({ scope: "dm:13", sessionId: groupSession }), /Duplicate/);

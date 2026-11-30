@@ -7,7 +7,9 @@ const denied = reason => Object.freeze({ route: null, reason });
 function classify(message) {
   const { chat, message_id: messageId, is_topic_message: topic, message_thread_id: thread } = message ?? {};
   if (!chat || !positive(messageId) || !boolOrAbsent(chat.is_forum) || !boolOrAbsent(topic) ||
-      Object.hasOwn(message, "business_connection_id") || Object.hasOwn(message, "guest_query_id")) {
+      !boolOrAbsent(chat.is_direct_messages) || chat.is_direct_messages === true ||
+      Object.hasOwn(message, "business_connection_id") || Object.hasOwn(message, "guest_query_id") ||
+      Object.hasOwn(message, "direct_messages_topic")) {
     return denied("unsupported-message");
   }
   const chatId = chat.id;
