@@ -4,6 +4,8 @@ import { isAbsolute, join, relative } from "node:path";
 
 const pollSeconds = 25;
 const httpDeadlineMs = 35000;
+// Node treats timer delays above 2^31 - 1 ms as a 1 ms delay.
+const maxRetrySeconds = Math.floor((2 ** 31 - 1) / 1000);
 const fail = code => Object.assign(new Error(code), { code });
 
 function acquireLease(codexHome, token) {
@@ -86,6 +88,12 @@ async function requestUpdates({ token, offset, shutdown, deadline, fetcher }) {
 
   if (response.status === 401 || payload?.error_code === 401) throw fail("TELEGRAM_POLL_UNAUTHORIZED");
   if (response.status === 409 || payload?.error_code === 409) throw fail("TELEGRAM_POLLER_CONFLICT");
+  if (response.status === 429 || payload?.error_code === 429) {
+    const error = fail("TELEGRAM_POLL_RATE_LIMITED");
+    const seconds = payload?.parameters?.retry_after;
+    if (Number.isSafeInteger(seconds) && seconds > 0 && seconds <= maxRetrySeconds) error.retryAfter = seconds;
+    throw error;
+  }
   if (!response.ok || payload?.ok !== true) throw fail("TELEGRAM_POLL_REJECTED");
   if (!Array.isArray(payload.result) || payload.result.some((update, index, entries) =>
     !Number.isSafeInteger(update?.update_id) || update.update_id < offset || update.update_id === Number.MAX_SAFE_INTEGER ||

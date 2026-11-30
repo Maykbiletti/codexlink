@@ -85,6 +85,19 @@ test("a conflict disables the lease before any further fetch and never emits a r
   assert.equal(calls, 1);
 });
 
+test("rate limiting exposes only valid, representable wait times", async t => {
+  const codexHome = fixture(t);
+  for (const [retryAfter, expected] of [[4, 4], ["4", undefined], [0, undefined], [-1, undefined],
+    [1.5, undefined], [2147484, undefined], [Number.MAX_SAFE_INTEGER, undefined]]) {
+    await withNativeTelegramPoller({ codexHome, token, fetcher: async () => ({ status: 429, ok: false,
+      json: async () => ({ ok: false, error_code: 429, parameters: { retry_after: retryAfter }, description: token })
+    }) }, async poll => {
+      await assert.rejects(poll(0), error => error.code === "TELEGRAM_POLL_RATE_LIMITED" &&
+        error.message === "TELEGRAM_POLL_RATE_LIMITED" && error.retryAfter === expected);
+    });
+  }
+});
+
 test("the owner aborts an abandoned request and waits for it before releasing", async t => {
   const codexHome = fixture(t);
   let request;
