@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { runNativeTelegramQueue } from "../telegram-plugin/lib/native-telegram-queue.js";
+import { createNativeTelegramRouter } from "../telegram-plugin/lib/native-telegram-routing.js";
 
 const sqlite = await import("node:sqlite").catch(() => undefined);
 const token = "123456789:synthetic_token_not_a_real_bot";
@@ -57,6 +58,32 @@ test("durable native queue resumes without copying denied content or confirming 
     assert.deepEqual(stored.message.document, { file_id: "synthetic_file", file_name: "fixture.txt" });
     assert.ok(!rows[0].payload.includes(token));
     assert.ok(!rows[0].payload.includes("quoted fixture"));
+  });
+});
+
+test("ingress keeps blocked updates blocked after projection and preserves supported file references only", { skip: !sqlite }, async t => {
+  const opts = fixture(t);
+  const input = [
+    { update_id: 7, message: { ...updates[0].message, business_connection_id: "synthetic" } },
+    ...["voice", "audio", "video_note", "sticker"].map((kind, index) => ({
+      update_id: 8 + index,
+      message: { chat: { id: 12, type: "private" }, message_id: 9 + index, [kind]: { file_id: kind, thumbnail: { file_id: "nested fixture" } } }
+    }))
+  ];
+  await assert.rejects(runNativeTelegramQueue({ ...opts, initialOffset: 7, fetcher: async (_url, req) => {
+    if (JSON.parse(req.body).offset !== 7) return conflict();
+    return { status: 200, ok: true, json: async () => ({ ok: true, result: input }) };
+  } }), { code: "TELEGRAM_POLLER_CONFLICT" });
+  const router = createNativeTelegramRouter(bindings);
+  record(opts, db => {
+    const [blocked, ...rest] = db.prepare("SELECT payload FROM pending ORDER BY update_id").all().map(row => JSON.parse(row.payload));
+    assert.equal(blocked.message.business_connection_id, undefined);
+    assert.equal(router.resolve(blocked.message).route.sessionId, sessionId);
+    assert.equal(router.restoreQueued(blocked).route, null);
+    for (const [index, kind] of ["voice", "audio", "video_note", "sticker"].entries()) {
+      assert.deepEqual(rest[index].message[kind], { file_id: kind });
+      assert.equal(router.restoreQueued(rest[index]).route.sessionId, sessionId);
+    }
   });
 });
 

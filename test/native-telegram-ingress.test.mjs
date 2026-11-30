@@ -161,3 +161,20 @@ test("a rate limit with a non-JSON body is still a hard stop, not a transport re
     fetcher: async () => new Response("Bad response", { status: 429 })
   }, { wait: () => assert.fail("unparseable 429 must not retry") }), { code: "TELEGRAM_POLL_RATE_LIMITED" });
 });
+
+test("502, 503 and 504 stop from the status line without reading a broken proxy body", async t => {
+  const { codexHome } = fixture(t);
+  for (const status of [502, 503, 504]) {
+    let fetched = 0;
+    let read = false;
+    await assert.rejects(runNativeTelegramIngress({ codexHome, token, bindings, readOffset: () => 6,
+      authorize: () => false, commitUpdate: () => assert.fail("upstream failure must not change the cursor"),
+      fetcher: async () => {
+        fetched++;
+        return { status, ok: false, json: async () => { read = true; throw new TypeError("synthetic truncated body"); } };
+      }
+    }, { wait: () => assert.fail("no retry policy for explicit 5xx statuses") }), { code: "TELEGRAM_POLL_UPSTREAM_REJECTED" });
+    assert.equal(fetched, 1);
+    assert.equal(read, false);
+  }
+});

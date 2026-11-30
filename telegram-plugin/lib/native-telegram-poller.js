@@ -63,6 +63,7 @@ async function requestUpdates({ token, offset, shutdown, deadline, fetcher }) {
   let response;
   let payload;
   let invalidBody = false;
+  let upstreamFailure = false;
   try {
     for (const signal of [shutdown, timeout]) {
       if (signal.aborted) cancel();
@@ -76,7 +77,9 @@ async function requestUpdates({ token, offset, shutdown, deadline, fetcher }) {
       body: JSON.stringify({ offset, timeout: pollSeconds, limit: 100, allowed_updates: ["message"] }),
       signal: transport.signal
     });
-    if (response.status !== 401 && response.status !== 409) {
+    upstreamFailure = [502, 503, 504].includes(response.status);
+    const discardBody = response.status === 401 || response.status === 409 || upstreamFailure;
+    if (!discardBody) {
       try {
         payload = await response.json();
       } catch (error) {
@@ -85,7 +88,7 @@ async function requestUpdates({ token, offset, shutdown, deadline, fetcher }) {
       }
     }
     transport.signal.throwIfAborted();
-    if (response.status === 401 || response.status === 409) cancel();
+    if (discardBody) cancel();
   } catch {
     if (shutdown.aborted) throw fail("TELEGRAM_POLLER_CLOSED");
     if (timeout.aborted) throw fail("TELEGRAM_POLL_TIMEOUT");
@@ -97,6 +100,7 @@ async function requestUpdates({ token, offset, shutdown, deadline, fetcher }) {
 
   if (response.status === 401 || payload?.error_code === 401) throw fail("TELEGRAM_POLL_UNAUTHORIZED");
   if (response.status === 409 || payload?.error_code === 409) throw fail("TELEGRAM_POLLER_CONFLICT");
+  if (upstreamFailure) throw fail("TELEGRAM_POLL_UPSTREAM_REJECTED");
   if (response.status === 429 || payload?.error_code === 429) {
     const error = fail("TELEGRAM_POLL_RATE_LIMITED");
     const seconds = payload?.parameters?.retry_after;

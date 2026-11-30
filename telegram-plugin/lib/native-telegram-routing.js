@@ -3,6 +3,8 @@ const positive = value => Number.isSafeInteger(value) && value > 0;
 const negative = value => Number.isSafeInteger(value) && value < 0;
 const boolOrAbsent = value => value === undefined || typeof value === "boolean";
 const denied = reason => Object.freeze({ route: null, reason });
+const plainObject = value => value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
+const ownValue = (object, key) => Object.getOwnPropertyDescriptor(object, key)?.value;
 
 function classify(message) {
   const { chat, message_id: messageId, is_topic_message: topic, message_thread_id: thread } = message ?? {};
@@ -56,15 +58,29 @@ export function createNativeTelegramRouter(bindings, { retiredSessionIds = [] } 
     byScope.set(scope, sessionId);
     assigned.add(sessionId);
   }
+  function resolve(message) {
+    const source = classify(message);
+    if (!source.scope) return source;
+    const sessionId = byScope.get(source.scope);
+    if (!sessionId) return denied("unbound-chat");
+    const route = Object.freeze({ ...source, sessionId });
+    verified.add(route);
+    return Object.freeze({ route, reason: null });
+  }
   return Object.freeze({
-    resolve(message) {
-      const source = classify(message);
-      if (!source.scope) return source;
-      const sessionId = byScope.get(source.scope);
-      if (!sessionId) return denied("unbound-chat");
-      const route = Object.freeze({ ...source, sessionId });
-      verified.add(route);
-      return Object.freeze({ route, reason: null });
+    resolve,
+    restoreQueued(entry) {
+      // Only for decoded rows from the native queue, not caller-provided reply parameters.
+      if (!plainObject(entry) || ownValue(entry, "state") !== "queued") return denied("not-queued");
+      const persisted = ownValue(entry, "route");
+      const message = ownValue(entry, "message");
+      if (!plainObject(persisted) || !plainObject(message)) return denied("stored-route-unverified");
+      const resolved = resolve(message);
+      if (!resolved.route) return denied("stored-route-unverified");
+      const keys = Object.keys(resolved.route);
+      if (Reflect.ownKeys(persisted).length !== keys.length ||
+          keys.some(key => ownValue(persisted, key) !== resolved.route[key])) return denied("stored-route-changed");
+      return resolved;
     },
     replyAddress(route, { quoteGroup = false } = {}) {
       if (!verified.has(route)) throw new Error("Unverified Telegram reply route");

@@ -82,3 +82,39 @@ test("outbound addressing is granted only by the same router and quotes groups o
   assert.throws(() => router.replyAddress({ ...group }), /Unverified/);
   assert.throws(() => routing.createNativeTelegramRouter(bind).replyAddress(group), /Unverified/);
 });
+
+test("only a queued entry with the exact persisted binding can recover its route", () => {
+  const router = routing.createNativeTelegramRouter(bind);
+  const stored = JSON.parse(JSON.stringify({ state: "queued", message: forum(), route: router.resolve(forum()).route }));
+  const reopened = routing.createNativeTelegramRouter(bind);
+  assert.throws(() => reopened.replyAddress(stored.route), /Unverified/);
+  const verified = reopened.restoreQueued(stored).route;
+  assert.deepEqual(reopened.replyAddress(verified), {
+    chat_id: -56, message_thread_id: 9, reply_parameters: { message_id: 17, allow_sending_without_reply: false }
+  });
+  for (const changed of [
+    { ...stored, state: "blocked" },
+    { ...stored, state: undefined },
+    Object.create(stored),
+    { ...stored, route: null },
+    { ...stored, route: { ...stored.route, sessionId: dmSession } },
+    { ...stored, route: { ...stored.route, telegramThreadId: 10 } },
+    { ...stored, route: { ...stored.route, fallback: true } },
+    { ...stored, message: privateMessage() },
+    { ...stored, message: { ...forum(), message_id: 18 } },
+    { ...stored, message: { ...forum(), guest_query_id: "synthetic" } }
+  ]) assert.equal(reopened.restoreQueued(changed).route, null);
+  const moved = routing.createNativeTelegramRouter(bind.map(binding => binding.scope === "topic:-56:9"
+    ? { ...binding, sessionId: oldSession } : binding));
+  assert.equal(moved.restoreQueued(stored).route, null);
+});
+
+test("a blocked entry never reads its projected message or old route", () => {
+  const router = routing.createNativeTelegramRouter(bind);
+  const blocked = {
+    state: "blocked",
+    get message() { assert.fail("blocked message must not be read"); },
+    get route() { assert.fail("blocked route must not be read"); }
+  };
+  assert.equal(router.restoreQueued(blocked).reason, "not-queued");
+});

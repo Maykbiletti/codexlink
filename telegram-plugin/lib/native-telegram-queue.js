@@ -9,6 +9,7 @@ const applicationId = 0x434c5451;
 const cursorSchema = "CREATE TABLE cursor (id INTEGER PRIMARY KEY CHECK(id = 1), next_offset INTEGER NOT NULL CHECK(next_offset >= 0)) STRICT";
 const pendingSchema = "CREATE TABLE pending (update_id INTEGER PRIMARY KEY CHECK(update_id >= 0), payload TEXT NOT NULL, received_at INTEGER NOT NULL) STRICT";
 const fileKeys = ["file_id", "file_unique_id", "file_name", "mime_type", "file_size"];
+const fileKinds = ["document", "video", "animation", "voice", "audio", "video_note", "sticker"];
 
 function scalars(from, keys) {
   return Object.fromEntries(keys.flatMap(key => {
@@ -27,7 +28,7 @@ function storedEntry(entry) {
     payload.reply_to_message = { message_id: message.reply_to_message.message_id };
   }
   if (Array.isArray(message.photo)) payload.photo = message.photo.map(photo => scalars(photo, fileKeys));
-  for (const kind of ["document", "video", "animation"]) {
+  for (const kind of fileKinds) {
     if (message[kind]) payload[kind] = scalars(message[kind], fileKeys);
   }
   return { ...entry, message: payload };
