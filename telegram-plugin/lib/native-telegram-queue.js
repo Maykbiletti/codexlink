@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, openSync, realpathSync } from "node:fs";
 import { join, relative } from "node:path";
 import { runNativeTelegramIngress } from "./native-telegram-ingress.js";
+import { acquireNativeTelegramPollerLease } from "./native-telegram-lease.js";
 
 const fail = code => Object.assign(new Error(code), { code });
 const offsetValid = value => Number.isSafeInteger(value) && value >= 0;
@@ -42,7 +43,7 @@ function safePath(path, directory, optional = false) {
   return stat;
 }
 
-function openQueue(DatabaseSync, { codexHome, token, initialOffset }) {
+function openQueue(DatabaseSync, { codexHome, token, initialOffset }, { maintenance = false, readOnly = false } = {}) {
   const home = realpathSync.native(codexHome);
   const digest = createHash("sha256").update(token).digest("hex");
   const dirs = [join(home, "channels"), join(home, "channels", "codexlink-telegram-native")];
@@ -61,6 +62,7 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset }) {
     }
   }
   checkSidecars();
+  if (maintenance && lstatSync(`${file}-journal`, { throwIfNoEntry: false })) throw fail("TELEGRAM_QUEUE_JOURNAL_PRESENT");
   if (initialize) {
     if (lstatSync(`${file}-journal`, { throwIfNoEntry: false })) throw fail("TELEGRAM_QUEUE_JOURNAL_PRESENT");
     closeSync(openSync(file, "wx", 0o600));
@@ -73,12 +75,14 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset }) {
     if (current.dev !== expected.dev || current.ino !== expected.ino || current.birthtimeNs !== expected.birthtimeNs) {
       throw fail("TELEGRAM_QUEUE_FILE_CHANGED");
     }
+    return current;
   };
 
-  const db = new DatabaseSync(file, { allowExtension: false, enableDoubleQuotedStringLiterals: false });
+  const db = new DatabaseSync(file, { readOnly, allowExtension: false, enableDoubleQuotedStringLiterals: false });
   try {
     validateFile();
-    db.exec("PRAGMA trusted_schema = OFF; PRAGMA synchronous = EXTRA; PRAGMA secure_delete = ON;");
+    db.exec("PRAGMA trusted_schema = OFF;");
+    if (!readOnly) db.exec("PRAGMA synchronous = EXTRA; PRAGMA secure_delete = ON;");
     if (db.prepare("PRAGMA journal_mode").get().journal_mode !== "delete") throw fail("TELEGRAM_QUEUE_JOURNAL_UNSUPPORTED");
     if (initialize) {
       db.exec(`BEGIN IMMEDIATE; PRAGMA application_id = ${applicationId}; PRAGMA user_version = 1; ${cursorSchema}; ${pendingSchema};`);
@@ -93,6 +97,37 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset }) {
       throw fail("TELEGRAM_QUEUE_SCHEMA_INVALID");
     }
     const cursor = db.prepare("SELECT next_offset FROM cursor WHERE id = 1");
+    if (maintenance) {
+      const countPending = db.prepare("SELECT count(*) AS count FROM pending");
+      return {
+        root,
+        snapshot() {
+          const stat = validateFile();
+          const offset = cursor.get()?.next_offset;
+          const count = countPending.get().count;
+          if (!offsetValid(offset) || !offsetValid(count)) throw fail("TELEGRAM_QUEUE_STATE_INVALID");
+          return { offset, count, stamp: [stat.dev, stat.ino, stat.birthtimeNs, stat.size, stat.mtimeNs, stat.ctimeNs].map(String) };
+        },
+        clearPending(expectedOffset, expectedCount) {
+          validateFile();
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            if (cursor.get()?.next_offset !== expectedOffset || countPending.get().count !== expectedCount) {
+              throw fail("TELEGRAM_DELETE_PREVIEW_CHANGED");
+            }
+            const { changes } = db.prepare("DELETE FROM pending").run();
+            if (changes !== expectedCount) throw fail("TELEGRAM_DELETE_PREVIEW_CHANGED");
+            validateFile();
+            db.exec("COMMIT");
+            return changes;
+          } catch (error) {
+            try { db.exec("ROLLBACK"); } catch { /* Do not retry an uncertain delete. */ }
+            throw error;
+          }
+        },
+        close: () => db.close()
+      };
+    }
     const updateCursor = db.prepare("UPDATE cursor SET next_offset = ? WHERE id = 1 AND next_offset = ?");
     const insert = db.prepare("INSERT INTO pending (update_id, payload, received_at) VALUES (?, ?, ?)");
     return {
@@ -124,10 +159,30 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset }) {
   }
 }
 
-export async function runNativeTelegramQueue(options, dependencies) {
-  if (options.initialOffset !== undefined && !offsetValid(options.initialOffset)) throw fail("TELEGRAM_QUEUE_INITIAL_OFFSET_INVALID");
+async function sqliteDatabase() {
   const { DatabaseSync } = await import("node:sqlite").catch(() => ({}));
   if (!DatabaseSync) throw fail("TELEGRAM_QUEUE_SQLITE_UNAVAILABLE");
+  return DatabaseSync;
+}
+
+export async function withNativeTelegramQueueMaintenance(config, { readOnly }, visit) {
+  const DatabaseSync = await sqliteDatabase();
+  const release = acquireNativeTelegramPollerLease(config, { initialize: false });
+  let queue;
+  try {
+    queue = openQueue(DatabaseSync, { codexHome: config.codexHome, token: config.token }, { maintenance: true, readOnly });
+    return await visit(queue);
+  } catch (error) {
+    if (typeof error?.code === "string" && error.code.startsWith("TELEGRAM_")) throw error;
+    throw fail("TELEGRAM_DELETE_IO_FAILED");
+  } finally {
+    try { queue?.close(); } finally { release(); }
+  }
+}
+
+export async function runNativeTelegramQueue(options, dependencies) {
+  if (options.initialOffset !== undefined && !offsetValid(options.initialOffset)) throw fail("TELEGRAM_QUEUE_INITIAL_OFFSET_INVALID");
+  const DatabaseSync = await sqliteDatabase();
   let queue;
   await runNativeTelegramIngress({ ...options,
     // The ingress runner opens and closes this store while holding the bot's polling lease.

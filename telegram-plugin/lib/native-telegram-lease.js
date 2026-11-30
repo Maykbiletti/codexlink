@@ -83,9 +83,9 @@ function assertNoRecovery(paths) {
   if (lstatSync(paths.recovery, { throwIfNoEntry: false })) throw fail("TELEGRAM_POLLER_RECOVERY_BUSY");
 }
 
-export function acquireNativeTelegramPollerLease(config) {
+export function acquireNativeTelegramPollerLease(config, { initialize = true } = {}) {
   return safeFs(() => {
-    const paths = lockPaths(config, true);
+    const paths = lockPaths(config, initialize);
     assertNoRecovery(paths);
     const release = reserve(paths, paths.active, "TELEGRAM_POLLER_LOCKED");
     // A recovery can start between the first guard check and opening the lease.
