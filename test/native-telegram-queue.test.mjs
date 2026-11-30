@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { runNativeTelegramQueue } from "../telegram-plugin/lib/native-telegram-queue.js";
 import { createNativeTelegramRouter } from "../telegram-plugin/lib/native-telegram-routing.js";
+import { inspectNativeTelegramRecovery, releaseNativeTelegramStaleLease } from "../telegram-plugin/lib/native-telegram-lease.js";
 
 const sqlite = await import("node:sqlite").catch(() => undefined);
 const token = "123456789:synthetic_token_not_a_real_bot";
@@ -127,6 +128,21 @@ for (const stage of ["before-commit", "after-commit"]) {
     });
     await assert.rejects(runNativeTelegramQueue({ ...opts, fetcher: () => assert.fail("stale lock must prevent all polling") }), {
       code: "TELEGRAM_POLLER_LOCKED"
+    });
+    const permit = inspectNativeTelegramRecovery(opts);
+    assert.equal(permit.ownerPid, child.pid);
+    releaseNativeTelegramStaleLease(permit, { confirmed: true });
+    const offsets = [];
+    await assert.rejects(runNativeTelegramQueue({ ...opts, fetcher: async (_url, req) => {
+      const { offset } = JSON.parse(req.body);
+      offsets.push(offset);
+      if (offset >= 8) return conflict();
+      return { status: 200, ok: true, json: async () => ({ ok: true, result: [updates[0]] }) };
+    } }), { code: "TELEGRAM_POLLER_CONFLICT" });
+    assert.deepEqual(offsets, committed ? [8] : [7, 8]);
+    record(opts, db => {
+      assert.equal(db.prepare("SELECT next_offset FROM cursor").get().next_offset, 8);
+      assert.equal(db.prepare("SELECT COUNT(*) AS count FROM pending").get().count, 1);
     });
   });
 }

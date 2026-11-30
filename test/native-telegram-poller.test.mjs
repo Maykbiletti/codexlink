@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { linkSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { withNativeTelegramPoller } from "../telegram-plugin/lib/native-telegram-poller.js";
+import { inspectNativeTelegramRecovery, releaseNativeTelegramStaleLease } from "../telegram-plugin/lib/native-telegram-lease.js";
 
 const token = "123456789:synthetic_token_not_a_real_bot";
 const moduleUrl = new URL("../telegram-plugin/lib/native-telegram-poller.js", import.meta.url).href;
@@ -15,6 +16,18 @@ function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), "codexlink-native-poll-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   return home;
+}
+
+const lockDir = codexHome => join(codexHome, "channels", "telegram-poller-locks");
+const activeLock = codexHome => join(lockDir(codexHome), readdirSync(lockDir(codexHome)).find(name => name.endsWith(".native.lock")));
+
+function abandonLease(codexHome) {
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { withNativeTelegramPoller } from ${JSON.stringify(moduleUrl)};
+    await withNativeTelegramPoller({ codexHome: process.env.TEST_HOME, token: process.env.TEST_TOKEN }, async () => process.exit(79));
+  `], { env: { ...process.env, TEST_HOME: codexHome, TEST_TOKEN: token }, timeout: 5000 });
+  assert.equal(child.status, 79, child.stderr?.toString());
+  return child.pid;
 }
 
 test("a live lease excludes another OS process and never stores the token", async t => {
@@ -115,14 +128,62 @@ test("the owner aborts an abandoned request and waits for it before releasing", 
 
 test("an unclean process exit does not silently transfer a polling lease", async t => {
   const codexHome = fixture(t);
-  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
-    import { withNativeTelegramPoller } from ${JSON.stringify(moduleUrl)};
-    await withNativeTelegramPoller({ codexHome: process.env.TEST_HOME, token: process.env.TEST_TOKEN }, async () => process.exit(79));
-  `], { env: { ...process.env, TEST_HOME: codexHome, TEST_TOKEN: token }, timeout: 5000 });
-  assert.equal(child.status, 79, child.stderr?.toString());
+  const ownerPid = abandonLease(codexHome);
   await assert.rejects(withNativeTelegramPoller({ codexHome, token }, () => assert.fail("unexpected lease transfer")), {
     code: "TELEGRAM_POLLER_LOCKED"
   });
+  const permit = inspectNativeTelegramRecovery({ codexHome, token });
+  assert.deepEqual(permit, { ownerPid });
+  assert.throws(() => releaseNativeTelegramStaleLease(permit), { code: "TELEGRAM_POLLER_RECOVERY_NOT_CONFIRMED" });
+  assert.throws(() => releaseNativeTelegramStaleLease({ ...permit }, { confirmed: true }), { code: "TELEGRAM_POLLER_RECOVERY_INVALID" });
+  assert.equal(readFileSync(activeLock(codexHome), "utf8"), `${ownerPid}\n`);
+  releaseNativeTelegramStaleLease(permit, { confirmed: true });
+  assert.deepEqual(readdirSync(lockDir(codexHome)), []);
+  assert.throws(() => releaseNativeTelegramStaleLease(permit, { confirmed: true }), { code: "TELEGRAM_POLLER_RECOVERY_INVALID" });
+  assert.equal(await withNativeTelegramPoller({ codexHome, token }, () => "available"), "available");
+});
+
+test("controlled recovery refuses to inspect a live owner or remove a replacement owner", async t => {
+  const codexHome = fixture(t);
+  abandonLease(codexHome);
+  const permit = inspectNativeTelegramRecovery({ codexHome, token });
+  const path = activeLock(codexHome);
+  renameSync(path, `${path}.fixture-replaced`);
+  await withNativeTelegramPoller({ codexHome, token }, () => {
+    assert.throws(() => inspectNativeTelegramRecovery({ codexHome, token }), { code: "TELEGRAM_POLLER_OWNER_NOT_DEAD" });
+    assert.throws(() => releaseNativeTelegramStaleLease(permit, { confirmed: true }), { code: "TELEGRAM_POLLER_LOCK_CHANGED" });
+    assert.equal(readFileSync(path, "utf8"), `${process.pid}\n`);
+  });
+});
+
+test("a recovery guard blocks both polling and another recovery", async t => {
+  const codexHome = fixture(t);
+  abandonLease(codexHome);
+  const permit = inspectNativeTelegramRecovery({ codexHome, token });
+  const guard = activeLock(codexHome).replace(/\.native\.lock$/, ".native-recovery.lock");
+  writeFileSync(guard, `${process.pid}\n`, { flag: "wx" });
+  await assert.rejects(withNativeTelegramPoller({ codexHome, token }, () => assert.fail("recovery guard must block polling")), {
+    code: "TELEGRAM_POLLER_RECOVERY_BUSY"
+  });
+  assert.throws(() => releaseNativeTelegramStaleLease(permit, { confirmed: true }), { code: "TELEGRAM_POLLER_RECOVERY_BUSY" });
+  assert.equal(readFileSync(guard, "utf8"), `${process.pid}\n`);
+  assert.equal(readFileSync(activeLock(codexHome), "utf8"), `${permit.ownerPid}\n`);
+});
+
+test("malformed PID records and hard-linked leases cannot be prepared for recovery", t => {
+  const codexHome = fixture(t);
+  abandonLease(codexHome);
+  const path = activeLock(codexHome);
+  const before = readFileSync(path, "utf8");
+  for (const invalid of ["", "0\n", "-1\n", "2147483648\n", "99\nextra"]) {
+    writeFileSync(path, invalid);
+    assert.throws(() => inspectNativeTelegramRecovery({ codexHome, token }), { code: "TELEGRAM_POLLER_LOCK_RECORD_INVALID" });
+    assert.equal(readFileSync(path, "utf8"), invalid);
+  }
+  writeFileSync(path, before);
+  linkSync(path, `${path}.fixture-hardlink`);
+  assert.throws(() => inspectNativeTelegramRecovery({ codexHome, token }), { code: "TELEGRAM_POLLER_LOCK_CHANGED" });
+  assert.equal(readFileSync(path, "utf8"), before);
 });
 
 test("native fetch cancels a real, stalled response body on loopback", { timeout: 5000 }, async t => {

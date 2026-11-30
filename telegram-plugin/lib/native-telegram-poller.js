@@ -1,60 +1,10 @@
-import { createHash } from "node:crypto";
-import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative } from "node:path";
+import { acquireNativeTelegramPollerLease } from "./native-telegram-lease.js";
 
 const pollSeconds = 25;
 const httpDeadlineMs = 35000;
 // Node treats timer delays above 2^31 - 1 ms as a 1 ms delay.
 const maxRetrySeconds = Math.floor((2 ** 31 - 1) / 1000);
 const fail = code => Object.assign(new Error(code), { code });
-
-function acquireLease(codexHome, token) {
-  if (typeof codexHome !== "string" || !isAbsolute(codexHome)) throw fail("TELEGRAM_POLLER_LOCK_HOME_INVALID");
-  const home = realpathSync.native(codexHome);
-  const channels = join(home, "channels");
-  const root = join(channels, "telegram-poller-locks");
-  mkdirSync(channels, { recursive: true, mode: 0o700 });
-  checkDirectory(channels);
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  checkDirectory(root);
-  const digest = createHash("sha256").update(token).digest("hex");
-  const pathname = join(root, `${digest}.native.lock`);
-  let fd;
-  try {
-    fd = openSync(pathname, "wx", 0o600);
-  } catch (error) {
-    if (error?.code === "EEXIST") throw fail("TELEGRAM_POLLER_LOCKED");
-    throw fail("TELEGRAM_POLLER_LOCK_OPEN_FAILED");
-  }
-  const release = () => {
-    try {
-      checkDirectory(root);
-      const { dev, ino } = fstatSync(fd, { bigint: true });
-      const actual = lstatSync(pathname, { bigint: true });
-      if (!actual.isFile() || actual.nlink !== 1n || actual.dev !== dev || actual.ino !== ino) {
-        throw fail("TELEGRAM_POLLER_LOCK_CHANGED");
-      }
-      unlinkSync(pathname);
-    } finally {
-      closeSync(fd);
-    }
-  };
-  try {
-    writeFileSync(fd, `${process.pid}\n`);
-    fsyncSync(fd);
-  } catch {
-    release();
-    throw fail("TELEGRAM_POLLER_LOCK_WRITE_FAILED");
-  }
-  return release;
-}
-
-function checkDirectory(pathname) {
-  const info = lstatSync(pathname);
-  if (!info.isDirectory() || info.isSymbolicLink() || relative(pathname, realpathSync.native(pathname)) !== "") {
-    throw fail("TELEGRAM_POLLER_LOCK_PATH_UNSAFE");
-  }
-}
 
 async function requestUpdates({ token, offset, shutdown, deadline, fetcher }) {
   const timeout = deadline(httpDeadlineMs);
@@ -120,9 +70,8 @@ async function requestUpdates({ token, offset, shutdown, deadline, fetcher }) {
 // Only the native runner may own this capability. It does not confirm offsets:
 // the caller supplies the next offset only after committing its accepted updates.
 export async function withNativeTelegramPoller({ codexHome, token, signal, fetcher = globalThis.fetch, deadline = AbortSignal.timeout }, run) {
-  if (typeof token !== "string" || !/^\d+:[A-Za-z0-9_-]+$/.test(token)) throw fail("TELEGRAM_POLL_TOKEN_INVALID");
   if (signal?.aborted) throw fail("TELEGRAM_POLLER_CLOSED");
-  const release = acquireLease(codexHome, token);
+  const release = acquireNativeTelegramPollerLease({ codexHome, token });
   const controller = new AbortController();
   const stop = () => controller.abort();
   signal?.addEventListener("abort", stop, { once: true });
