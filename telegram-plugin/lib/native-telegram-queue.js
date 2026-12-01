@@ -224,9 +224,9 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndp
       async sendPending({ router, authorize, signal, makeClient, sendFetcher, sendDeadline }, requestedUpdateId) {
         if (replyPolicy === undefined) return;
         if (signal?.aborted) return "stopped";
-        const { language, releaseResponse, verifyResponse, prepareDelivery } = replyPolicy;
+        const { language, releaseResponse, verifyResponse, classifyResponse } = replyPolicy;
         const send = createNativeTelegramReplySender({ router, endpoint: dispatchEndpoint, authorize, token, language,
-          releaseResponse, verifyResponse, prepareDelivery, makeClient, fetcher: sendFetcher, deadline: sendDeadline });
+          releaseResponse, verifyResponse, classifyResponse, makeClient, fetcher: sendFetcher, deadline: sendDeadline });
         validateFile();
         const select = `SELECT d.update_id, d.thread_id, d.turn_id, p.payload
           FROM delivery d JOIN pending p USING (update_id) WHERE d.turn_id IS NOT NULL`;

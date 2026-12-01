@@ -8,7 +8,6 @@ const fail = code => Object.assign(new Error(code), { code });
 const invalidConfig = () => fail("TELEGRAM_NATIVE_CLI_CONFIG_INVALID");
 const usage = "Usage: codexlink telegram-native check | run | reply <update-id> --confirm";
 const botEnv = "BLUN_NATIVE_TELEGRAM_BOT_TOKEN";
-const guardEnv = "BLUN_NATIVE_TELEGRAM_GUARD_TOKEN";
 
 function parseArgs(args) {
   const [action, rawId, confirm] = args;
@@ -43,22 +42,20 @@ function knownObject(value, fields) {
 }
 
 async function loadOptions(signal, action) {
-  const token = process.env[botEnv], serviceToken = process.env[guardEnv];
-  if (typeof token !== "string" || !/^\d+:[A-Za-z0-9_-]+$/.test(token) || !serviceToken) {
+  const token = process.env[botEnv];
+  if (typeof token !== "string" || !/^\d+:[A-Za-z0-9_-]+$/.test(token)) {
     throw fail("TELEGRAM_NATIVE_CLI_CREDENTIALS_MISSING");
   }
-  // Keep the launcher-only credentials out of the subsequently loaded host policy's environment.
+  // Keep the bot credential (and any stale draft Guard credential) out of the host policy's environment.
   delete process.env[botEnv];
-  delete process.env[guardEnv];
+  delete process.env.BLUN_NATIVE_TELEGRAM_GUARD_TOKEN;
   try {
     const codexHome = join(homedir(), ".codex");
     const digest = createHash("sha256").update(token).digest("hex");
     const root = join(codexHome, "channels", "codexlink-telegram-native", digest);
     const config = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readHostFile(join(root, "launcher.json"))));
-    if (!knownObject(config, ["version", "dispatchEndpoint", "bindings", "retiredSessionIds", "initialOffset", "guard", "policySha256"]) ||
-        config.version !== 1 || typeof config.dispatchEndpoint !== "string" || !Array.isArray(config.bindings) ||
-        !knownObject(config.guard, ["endpoint", "language", "agentId"]) ||
-        ![config.guard.endpoint, config.guard.language, config.guard.agentId].every(value => typeof value === "string") ||
+    if (!knownObject(config, ["version", "dispatchEndpoint", "bindings", "retiredSessionIds", "initialOffset", "policySha256"]) ||
+        config.version !== 2 || typeof config.dispatchEndpoint !== "string" || !Array.isArray(config.bindings) ||
         typeof config.policySha256 !== "string" || !/^[0-9a-f]{64}$/.test(config.policySha256) ||
         (config.initialOffset !== undefined && (!Number.isSafeInteger(config.initialOffset) || config.initialOffset < 0))) {
       throw invalidConfig();
@@ -72,8 +69,7 @@ async function loadOptions(signal, action) {
       codexHome, token, signal, dispatchEndpoint: config.dispatchEndpoint, bindings: config.bindings,
       retiredSessionIds: config.retiredSessionIds,
       ...(action === "run" && config.initialOffset !== undefined ? { initialOffset: config.initialOffset } : {}),
-      authorize: policy.authorize,
-      guard: { ...config.guard, serviceToken, classifyResponse: policy.classifyResponse }
+      authorize: policy.authorize, classifyResponse: policy.classifyResponse
     };
   } catch { throw invalidConfig(); }
 }

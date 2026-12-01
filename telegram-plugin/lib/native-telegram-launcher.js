@@ -2,10 +2,8 @@ import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { validateNativeTelegramDispatchEndpoint } from "./native-telegram-dispatch.js";
-import { createNativeTelegramGuardDelivery } from "./native-telegram-guard-service.js";
 import { replyToNativeTelegramStoredTurn, runNativeTelegramQueue } from "./native-telegram-queue.js";
 import { createNativeTelegramRouter } from "./native-telegram-routing.js";
-import { validateNativeTelegramReplyPolicy } from "./native-telegram-send.js";
 
 const fail = code => Object.assign(new Error(code), { code });
 
@@ -27,11 +25,11 @@ function retirementCheck(codexHome, token) {
 }
 
 async function withManagedNativeTelegram({
-  codexHome, token, dispatchEndpoint, bindings, retiredSessionIds, initialOffset, signal, authorize, guard
+  codexHome, token, dispatchEndpoint, bindings, retiredSessionIds, initialOffset, signal, authorize, classifyResponse
 }, dependencies, use) {
   if (typeof codexHome !== "string" || !isAbsolute(codexHome) ||
       typeof token !== "string" || !/^\d+:[A-Za-z0-9_-]+$/.test(token) || typeof authorize !== "function" ||
-      !Array.isArray(bindings) || !bindings.length) throw fail("TELEGRAM_NATIVE_LAUNCH_CONFIG_INVALID");
+      typeof classifyResponse !== "function" || !Array.isArray(bindings) || !bindings.length) throw fail("TELEGRAM_NATIVE_LAUNCH_CONFIG_INVALID");
   validateNativeTelegramDispatchEndpoint(dispatchEndpoint);
   const routes = structuredClone(bindings);
   const retired = structuredClone(retiredSessionIds);
@@ -56,14 +54,11 @@ async function withManagedNativeTelegram({
     shutdown.throwIfAborted();
     return fetcher(url, init);
   };
-  const release = createNativeTelegramGuardDelivery({ ...guard, botToken: token });
-  validateNativeTelegramReplyPolicy(release.policy);
-  await release.checkReady(shutdown);
-  requireRetirement();
   try {
+    requireRetirement();
     return await use({
       codexHome, token, dispatchEndpoint, bindings: routes, retiredSessionIds: retired, initialOffset, signal: shutdown,
-      replyPolicy: release.policy, fetcher: guardedFetch(dependencies?.pollFetcher ?? globalThis.fetch),
+      replyPolicy: { classifyResponse }, fetcher: guardedFetch(dependencies?.pollFetcher ?? globalThis.fetch),
       authorize(message) {
         requireRetirement();
         return authorize(message);
@@ -76,7 +71,7 @@ async function withManagedNativeTelegram({
 }
 
 // Trusted host entry points. They do not provision sessions, create the retirement marker,
-// stop a legacy process, or accept a caller-supplied release policy.
+// stop a legacy process, or accept a caller-supplied delivery policy.
 export function launchManagedNativeTelegram(options, dependencies) {
   return withManagedNativeTelegram(options, dependencies, runNativeTelegramQueue);
 }
