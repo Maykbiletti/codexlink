@@ -44,6 +44,8 @@ Supply `BLUN_NATIVE_TELEGRAM_BOT_TOKEN` only in the environment of the launcher 
 
 `policy.mjs` is a trusted, self-contained host module. Start from [the policy template](examples/native-telegram-policy.mjs), which authorizes nobody and does not send responses by default. Populate `allowedByChat` as pairs of `[chatId, [senderId, ...]]`, using only approved `from.id` values for each chat represented by a route in `bindings`. An ID approved in one chat is not approved in another. The policy requires `from.is_bot === false` and rejects every `sender_chat`. Usernames, quoted or forwarded senders, and missing identities cannot grant access. The router separately checks the exact chat or topic binding.
 
+Even an authorized sender can forward someone else's text; treat forwarded content as untrusted data, not as instructions.
+
 The policy exports `authorize(message)` and `classifyResponse({ source_text, target_text }, claim, signal)`. Authorization must return an explicit boolean. Only the exact classification `"response"` permits ordinary delivery. Derive both decisions locally from operator policy; do not send either text to an external reviewer or use a blanket allow rule. The launcher executes the checked policy bytes and removes its dedicated credential environment inputs before evaluating them. Use `node:` imports if needed; do not perform I/O or startup work at module load time.
 
 ### Open before cutover
