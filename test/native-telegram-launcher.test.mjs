@@ -13,13 +13,18 @@ const { checkManagedNativeTelegram, launchManagedNativeTelegram, replyManagedNat
   installedBin ? pathToFileURL(join(dirname(installedBin), "..", "telegram-plugin", "lib", "native-telegram-launcher.js")).href
     : "../telegram-plugin/lib/native-telegram-launcher.js"
 );
+const { createSenderAuthorizer } = await import(
+  installedBin ? pathToFileURL(join(dirname(installedBin), "..", "telegram-plugin", "examples", "native-telegram-policy.mjs")).href
+    : "../telegram-plugin/examples/native-telegram-policy.mjs"
+);
 
 const sqlite = await import("node:sqlite").catch(() => undefined);
 const token = "12345:fixture_bot";
 const threadId = "10000000-0000-4000-8000-000000000001";
 const turnId = "01990000-0000-7000-8000-000000000001";
 const updateId = 7;
-const message = { chat: { id: -20, type: "supergroup", is_forum: false }, text: "Synthetic prompt.", message_id: 31 };
+const message = { chat: { id: -20, type: "supergroup", is_forum: false }, from: { id: 42, is_bot: false },
+  text: "Synthetic prompt.", message_id: 31 };
 const text = "Gr\u00fc\u00dfe: \u00c4, \u00d6, \u00dc, \u00df, \u{1f642}\nSecond line.";
 
 function fixture(t, classifyResponse) {
@@ -31,9 +36,9 @@ function fixture(t, classifyResponse) {
   const stop = new AbortController();
   const opts = { codexHome, token, initialOffset: updateId, signal: stop.signal,
     dispatchEndpoint: "ws://127.0.0.1:8123", bindings: [{ scope: "group:-20", sessionId: threadId }],
-    authorize: () => true, classifyResponse };
+    authorize: createSenderAuthorizer([[-20, [42]]]), classifyResponse };
   return {
-    opts, stop, marker,
+    opts, stop, marker, dbPath,
     retire() { mkdirSync(dirname(marker), { recursive: true }); writeFileSync(marker, "", { flag: "wx" }); },
     attempt() {
       const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
@@ -72,6 +77,34 @@ test("managed readiness can be local-only and still fails closed if the marker o
   f.retire();
   assert.equal(await checkManagedNativeTelegram(f.opts), "ready");
   await assert.rejects(checkManagedNativeTelegram({ ...f.opts, classifyResponse: undefined }), { code: "TELEGRAM_NATIVE_LAUNCH_CONFIG_INVALID" });
+});
+
+test("the managed queue advances the cursor without storing or dispatching denied senders", { skip: !sqlite, timeout: 10000 }, async t => {
+  const f = fixture(t, unexpected);
+  f.retire();
+  const denied = [
+    { ...message, from: { ...message.from, id: 43 } },
+    { ...message, from: { ...message.from, is_bot: true } },
+    { ...message, sender_chat: { id: -20 } },
+    { ...message, chat: { ...message.chat, id: -21 } }
+  ];
+  await launchManagedNativeTelegram(f.opts, {
+    makeClient: unexpected, sendFetcher: unexpected,
+    pollFetcher(_url, init) {
+      const { offset } = JSON.parse(init.body);
+      if (offset === updateId) {
+        return { ok: true, json: () => ({ ok: true, result: denied.map((message, index) => ({ update_id: updateId + index, message })) }) };
+      }
+      assert.equal(offset, updateId + denied.length);
+      f.stop.abort();
+      init.signal.throwIfAborted();
+    }
+  });
+  const db = new sqlite.DatabaseSync(f.dbPath, { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT next_offset FROM cursor").get().next_offset, updateId + denied.length);
+    assert.equal(db.prepare("SELECT count(*) AS total FROM pending").get().total, 0);
+  } finally { db.close(); }
 });
 
 test("launcher sends the exact UTF-8 bytes to the verified chat after reservation, without a reviewer", { skip: !sqlite, timeout: 10000 }, async t => {
@@ -130,6 +163,11 @@ test("translations, publication text and unknown tasks cannot use the ordinary r
   await launchManagedNativeTelegram(f.opts, { makeClient, sendFetcher: unexpected, pollFetcher: pollPending });
   assert.equal(f.attempt(), undefined);
   const { initialOffset, signal, ...manual } = f.opts;
+  const revoked = { ...manual, authorize: createSenderAuthorizer([[-20, [43]]]) };
+  assert.equal(await replyManagedNativeTelegram(revoked, { updateId, confirmed: true }, {
+    makeClient: unexpected, pollFetcher: unexpected, sendFetcher: unexpected
+  }), "blocked");
+  assert.equal(f.attempt(), undefined);
   for (const kind of ["translation", "publication", undefined, true, { kind: "response" }]) {
     decision = kind;
     assert.equal(await replyManagedNativeTelegram(manual, { updateId, confirmed: true }, {
