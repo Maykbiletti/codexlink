@@ -4,6 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { bindCurrentThread, bridgeStatus, consumeTeamRelayOnce, injectNext, listQueue, pollOnce, relayRepliesOnce, reply, tailActivity } from "./lib/bridge.js";
 import { loadConfig } from "./lib/env.js";
+import { isNativeTelegramManaged, isLegacyTelegramAccessError, requireLegacyTelegramAccess } from "./lib/native-telegram-mode.js";
 import { ensureStateLayout } from "./lib/paths.js";
 import { ensureBackgroundSidecars } from "./lib/sidecars.js";
 
@@ -33,7 +34,7 @@ const server = new Server(
   }
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
+const legacyToolList = {
   tools: [
     {
       name: "bridge_status",
@@ -112,9 +113,20 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       }
     }
   ]
-}));
+};
+
+server.setRequestHandler(ListToolsRequestSchema, async () => isNativeTelegramManaged(loadConfig())
+  ? { tools: legacyToolList.tools.filter(tool => tool.name === "bridge_status") }
+  : legacyToolList);
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  if (request.params.name !== "bridge_status") {
+    try { requireLegacyTelegramAccess(loadConfig()); }
+    catch (error) {
+      if (!isLegacyTelegramAccessError(error)) throw error;
+      return { ...textResult(error.code), isError: true };
+    }
+  }
   const args = request.params.arguments || {};
   switch (request.params.name) {
     case "bridge_status":

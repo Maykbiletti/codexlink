@@ -1,4 +1,7 @@
+import { requireLegacyTelegramAccess } from "./native-telegram-mode.js";
+
 function requireToken(config) {
+  requireLegacyTelegramAccess(config);
   if (!config.botToken) {
     throw new Error(`BLUN_TELEGRAM_BOT_TOKEN is missing in ${config.paths.envFile}`);
   }

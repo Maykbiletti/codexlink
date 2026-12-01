@@ -122,6 +122,24 @@ function Test-AllowedChatIdsFormat {
   return $true
 }
 
+function Assert-LegacyTelegramSetupAllowed {
+  param([string]$Token)
+
+  if ([string]::IsNullOrWhiteSpace($Token)) { return }
+  $hash = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $bytes = $hash.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Token.Trim()))
+    $digest = [BitConverter]::ToString($bytes).Replace("-", "").ToLowerInvariant()
+  } finally { $hash.Dispose() }
+  $root = Join-Path $env:USERPROFILE ".codex\channels\telegram-poller-locks"
+  foreach ($suffix in @(".native-only", ".native.lock", ".native-recovery.lock")) {
+    try { Get-Item -LiteralPath (Join-Path $root ($digest + $suffix)) -Force -ErrorAction Stop | Out-Null }
+    catch [System.Management.Automation.ItemNotFoundException] { continue }
+    catch { throw "TELEGRAM_LEGACY_ROUTE_CHECK_FAILED" }
+    throw "TELEGRAM_LEGACY_ROUTE_DISABLED"
+  }
+}
+
 function Invoke-TelegramSetupRequest {
   param(
     [string]$Token,
@@ -129,6 +147,7 @@ function Invoke-TelegramSetupRequest {
     [hashtable]$Body = @{}
   )
 
+  Assert-LegacyTelegramSetupAllowed -Token $Token
   $uri = "https://api.telegram.org/bot$Token/$Method"
   try {
     return Invoke-RestMethod -Method Post -Uri $uri -ContentType "application/json" -Body ($Body | ConvertTo-Json -Depth 10) -TimeoutSec 35
@@ -328,6 +347,9 @@ $currentToken = [string]$envValues["BLUN_TELEGRAM_BOT_TOKEN"]
 if (-not (Test-TelegramTokenFormat -Value $currentToken)) {
   $currentToken = [string]$envValues["TELEGRAM_BOT_TOKEN"]
 }
+if (Test-TelegramTokenFormat -Value $currentToken) {
+  Assert-LegacyTelegramSetupAllowed -Token $currentToken
+}
 
 $currentAllowedChatIds = [string]$envValues["BLUN_TELEGRAM_ALLOWED_CHAT_ID"]
 if (-not (Test-AllowedChatIdsFormat -Value $currentAllowedChatIds)) {
@@ -395,6 +417,7 @@ if ($needsToken) {
     -CurrentValue $currentToken `
     -Validator { param($v) Test-TelegramTokenFormat -Value $v } `
     -ErrorMessage "Bitte einen gueltigen Telegram Bot Token eingeben. Beispiel: 123456789:ABC..."
+  Assert-LegacyTelegramSetupAllowed -Token $currentToken
   $envValues["BLUN_TELEGRAM_BOT_TOKEN"] = $currentToken
   $changed = $true
   $tokenWasPrompted = $true
@@ -422,7 +445,7 @@ if ($needsChatIds -and -not $Json) {
       Write-Host "Hinweis: keine Chat-Allowlist gesetzt. Der Bot akzeptiert aktuell alle Chats, die er sehen kann." -ForegroundColor Yellow
     }
   } catch {
-    if ($tokenWasPrompted) {
+    if ($tokenWasPrompted -or $_.Exception.Message -in @("TELEGRAM_LEGACY_ROUTE_DISABLED", "TELEGRAM_LEGACY_ROUTE_CHECK_FAILED")) {
       throw
     }
     Write-Host $_.Exception.Message -ForegroundColor Yellow
