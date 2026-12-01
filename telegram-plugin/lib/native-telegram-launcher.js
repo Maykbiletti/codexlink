@@ -84,3 +84,7 @@ export function launchManagedNativeTelegram(options, dependencies) {
 export function replyManagedNativeTelegram(options, request, dependencies) {
   return withManagedNativeTelegram(options, dependencies, (runtime, calls) => replyToNativeTelegramStoredTurn(runtime, request, calls));
 }
+
+export function checkManagedNativeTelegram(options) {
+  return withManagedNativeTelegram(options, undefined, () => "ready");
+}
