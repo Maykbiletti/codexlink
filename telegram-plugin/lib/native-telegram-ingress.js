@@ -25,9 +25,9 @@ async function buildEntry(update, authorize, router) {
 
 export async function runNativeTelegramIngress({
   codexHome, token, signal, fetcher, deadline, bindings, retiredSessionIds,
-  readOffset, authorize, commitUpdate
+  readOffset, authorize, commitUpdate, dispatchPending = () => {}
 }, { wait = (ms, signal) => sleep(ms, undefined, { signal }), closeStore = () => {} } = {}) {
-  if ([readOffset, authorize, commitUpdate, wait, closeStore].some(fn => typeof fn !== "function")) {
+  if ([readOffset, authorize, commitUpdate, dispatchPending, wait, closeStore].some(fn => typeof fn !== "function")) {
     throw fail("TELEGRAM_INGRESS_HOST_INVALID");
   }
   const router = createNativeTelegramRouter(bindings, { retiredSessionIds });
@@ -43,6 +43,8 @@ export async function runNativeTelegramIngress({
     if (!Number.isSafeInteger(offset) || offset < 0) throw fail("TELEGRAM_INGRESS_OFFSET_INVALID");
     let transportBackoffMs = 1000;
     while (!signal?.aborted) {
+      await dispatchPending(router);
+      if (signal?.aborted) return;
       let updates;
       try {
         updates = await poll(offset);

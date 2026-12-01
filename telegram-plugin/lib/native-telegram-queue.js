@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, openSync, realpathSync } from "node:fs";
 import { join, relative } from "node:path";
+import { createNativeTelegramDispatcher, validateNativeTelegramDispatchEndpoint } from "./native-telegram-dispatch.js";
 import { runNativeTelegramIngress } from "./native-telegram-ingress.js";
 import { acquireNativeTelegramPollerLease } from "./native-telegram-lease.js";
 
@@ -9,6 +10,7 @@ const offsetValid = value => Number.isSafeInteger(value) && value >= 0;
 const applicationId = 0x434c5451;
 const cursorSchema = "CREATE TABLE cursor (id INTEGER PRIMARY KEY CHECK(id = 1), next_offset INTEGER NOT NULL CHECK(next_offset >= 0)) STRICT";
 const pendingSchema = "CREATE TABLE pending (update_id INTEGER PRIMARY KEY CHECK(update_id >= 0), payload TEXT NOT NULL, received_at INTEGER NOT NULL) STRICT";
+const deliverySchema = "CREATE TABLE delivery (update_id INTEGER PRIMARY KEY REFERENCES pending(update_id) ON DELETE CASCADE, thread_id TEXT NOT NULL, turn_id TEXT) STRICT";
 const fileKeys = ["file_id", "file_unique_id", "file_name", "mime_type", "file_size"];
 const fileKinds = ["document", "video", "animation", "voice", "audio", "video_note", "sticker"];
 
@@ -43,7 +45,7 @@ function safePath(path, directory, optional = false) {
   return stat;
 }
 
-function openQueue(DatabaseSync, { codexHome, token, initialOffset }, { maintenance = false, readOnly = false } = {}) {
+function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndpoint }, { maintenance = false, readOnly = false } = {}) {
   const home = realpathSync.native(codexHome);
   const digest = createHash("sha256").update(token).digest("hex");
   const dirs = [join(home, "channels"), join(home, "channels", "codexlink-telegram-native")];
@@ -81,7 +83,7 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset }, { maintena
   const db = new DatabaseSync(file, { readOnly, allowExtension: false, enableDoubleQuotedStringLiterals: false });
   try {
     validateFile();
-    db.exec("PRAGMA trusted_schema = OFF;");
+    db.exec("PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON;");
     if (!readOnly) db.exec("PRAGMA synchronous = EXTRA; PRAGMA secure_delete = ON;");
     if (db.prepare("PRAGMA journal_mode").get().journal_mode !== "delete") throw fail("TELEGRAM_QUEUE_JOURNAL_UNSUPPORTED");
     if (initialize) {
@@ -91,10 +93,18 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset }, { maintena
       db.exec("COMMIT");
     }
     const schema = db.prepare("SELECT sql FROM sqlite_schema ORDER BY name").all().map(row => row.sql);
+    const version = db.prepare("PRAGMA user_version").get().user_version;
+    const expectedSchema = version === 1 ? [cursorSchema, pendingSchema] : [cursorSchema, deliverySchema, pendingSchema];
     if (db.prepare("PRAGMA application_id").get().application_id !== applicationId ||
-        db.prepare("PRAGMA user_version").get().user_version !== 1 ||
-        schema.length !== 2 || schema[0] !== cursorSchema || schema[1] !== pendingSchema) {
+        ![1, 2].includes(version) || schema.length !== expectedSchema.length ||
+        expectedSchema.some((expected, index) => schema[index] !== expected) ||
+        db.prepare("PRAGMA foreign_keys").get().foreign_keys !== 1) {
       throw fail("TELEGRAM_QUEUE_SCHEMA_INVALID");
+    }
+    if (dispatchEndpoint !== undefined && version === 1) {
+      db.exec(`BEGIN IMMEDIATE; ${deliverySchema}; PRAGMA user_version = 2;`);
+      validateFile();
+      db.exec("COMMIT");
     }
     const cursor = db.prepare("SELECT next_offset FROM cursor WHERE id = 1");
     if (maintenance) {
@@ -130,6 +140,19 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset }, { maintena
     }
     const updateCursor = db.prepare("UPDATE cursor SET next_offset = ? WHERE id = 1 AND next_offset = ?");
     const insert = db.prepare("INSERT INTO pending (update_id, payload, received_at) VALUES (?, ?, ?)");
+    function transaction(write) {
+      validateFile();
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const result = write();
+        validateFile();
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        try { db.exec("ROLLBACK"); } catch { /* Do not retry an uncertain commit. */ }
+        throw error;
+      }
+    }
     return {
       readOffset() {
         validateFile();
@@ -138,18 +161,47 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset }, { maintena
       commitUpdate({ expectedOffset, nextOffset, entry }) {
         if (!offsetValid(expectedOffset) || !offsetValid(nextOffset) || nextOffset <= expectedOffset ||
             (entry !== undefined && entry.updateId !== nextOffset - 1)) throw fail("TELEGRAM_QUEUE_COMMIT_INVALID");
-        validateFile();
-        db.exec("BEGIN IMMEDIATE");
-        try {
+        return transaction(() => {
           if (updateCursor.run(nextOffset, expectedOffset).changes !== 1) throw fail("TELEGRAM_QUEUE_OFFSET_CHANGED");
           if (entry !== undefined) insert.run(entry.updateId, JSON.stringify(storedEntry(entry)), Date.now());
-          validateFile();
-          db.exec("COMMIT");
-        } catch (error) {
-          try { db.exec("ROLLBACK"); } catch { /* The runner stops even if rollback itself fails. */ }
-          throw error;
+          return nextOffset;
+        });
+      },
+      async dispatchPending({ router, authorize, signal, makeClient }) {
+        if (dispatchEndpoint === undefined) return;
+        validateFile();
+        const heads = new Map();
+        const outstanding = db.prepare(`SELECT p.update_id, p.payload, d.thread_id AS reserved_thread
+          FROM pending p LEFT JOIN delivery d USING (update_id) WHERE d.turn_id IS NULL ORDER BY p.update_id`);
+        for (const row of outstanding.iterate()) {
+          const entry = JSON.parse(row.payload);
+          if (entry?.updateId !== row.update_id) throw fail("TELEGRAM_QUEUE_STATE_INVALID");
+          const { route } = router.restoreQueued(entry);
+          if (route && !heads.has(route.sessionId)) heads.set(route.sessionId, { ...row, entry });
         }
-        return nextOffset;
+        const currentPayload = db.prepare("SELECT payload FROM pending WHERE update_id = ?");
+        const reserve = db.prepare("INSERT INTO delivery (update_id, thread_id) VALUES (?, ?) ON CONFLICT(update_id) DO NOTHING");
+        const complete = db.prepare("UPDATE delivery SET turn_id = ? WHERE update_id = ? AND thread_id = ? AND turn_id IS NULL");
+        for (const row of heads.values()) {
+          if (signal?.aborted) return;
+          // An unconfirmed reservation holds its own route, not every other chat.
+          if (row.reserved_thread !== null) continue;
+          function checkPayload(updateId) {
+            if (updateId !== row.update_id || currentPayload.get(updateId)?.payload !== row.payload) {
+              throw fail("TELEGRAM_QUEUE_STATE_INVALID");
+            }
+          }
+          await createNativeTelegramDispatcher({ router, endpoint: dispatchEndpoint, authorize, signal, makeClient, receiptStore: {
+            reserve: ({ updateId, threadId }) => transaction(() => {
+              checkPayload(updateId);
+              return reserve.run(updateId, threadId).changes === 1;
+            }),
+            complete: ({ updateId, threadId, turnId }) => transaction(() => {
+              checkPayload(updateId);
+              return complete.run(turnId, updateId, threadId).changes === 1;
+            })
+          } })(row.entry);
+        }
       },
       close: () => db.close()
     };
@@ -182,11 +234,15 @@ export async function withNativeTelegramQueueMaintenance(config, { readOnly }, v
 
 export async function runNativeTelegramQueue(options, dependencies) {
   if (options.initialOffset !== undefined && !offsetValid(options.initialOffset)) throw fail("TELEGRAM_QUEUE_INITIAL_OFFSET_INVALID");
+  if (options.dispatchEndpoint !== undefined) validateNativeTelegramDispatchEndpoint(options.dispatchEndpoint);
   const DatabaseSync = await sqliteDatabase();
   let queue;
   await runNativeTelegramIngress({ ...options,
     // The ingress runner opens and closes this store while holding the bot's polling lease.
     readOffset: () => (queue = openQueue(DatabaseSync, options)).readOffset(),
-    commitUpdate: input => queue.commitUpdate(input)
+    commitUpdate: input => queue.commitUpdate(input),
+    dispatchPending: router => queue.dispatchPending({
+      router, authorize: options.authorize, signal: options.signal, makeClient: dependencies?.makeClient
+    })
   }, { ...dependencies, closeStore: () => queue?.close() });
 }
