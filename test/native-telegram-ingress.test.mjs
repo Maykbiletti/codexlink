@@ -94,6 +94,70 @@ test("a valid Telegram wait keeps the polling lease and reuses the same cursor",
   assert.deepEqual(steps, [6, 7000, 6]);
 });
 
+test("dispatch wakes after commit and retries while the same long poll is still open", { timeout: 5000 }, async t => {
+  const { codexHome, read, commit } = fixture(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const secondPoll = Promise.withResolvers();
+  const visited = [];
+  let polls = 0;
+  await runNativeTelegramIngress({ codexHome, token, bindings, readOffset: () => read().offset,
+    authorize: () => true, signal: controller.signal, commitUpdate: commit,
+    fetcher: async (_target, request) => {
+      assert.equal(JSON.parse(request.body).timeout, 25);
+      if (++polls === 1) return success([batch[0]]);
+      secondPoll.resolve();
+      await new Promise(resolve => request.signal.addEventListener("abort", resolve, { once: true }));
+      return success([]);
+    },
+    async dispatchPending() {
+      visited.push(read().offset);
+      if (visited.length < 3) return;
+      await secondPoll.promise;
+      assert.equal(polls, 2);
+      controller.abort();
+    }
+  }, { waitForDispatch: async (_ms, signal) => {
+    await secondPoll.promise;
+    signal.throwIfAborted();
+  } });
+  assert.deepEqual(visited, [0, 8, 8]);
+});
+
+test("a dispatch integrity failure cancels the long poll before closing the store or freeing the lease", { timeout: 5000 }, async t => {
+  const { codexHome } = fixture(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const polling = Promise.withResolvers();
+  const events = [];
+  const error = Object.assign(new Error("TELEGRAM_QUEUE_FILE_CHANGED"), { code: "TELEGRAM_QUEUE_FILE_CHANGED" });
+  const running = runNativeTelegramIngress({ codexHome, token, bindings, signal: controller.signal, readOffset: () => 6,
+    authorize: () => true, commitUpdate: () => assert.fail("no update can commit"),
+    fetcher: async (_target, request) => {
+      events.push("poll");
+      polling.resolve();
+      await new Promise(resolve => request.signal.addEventListener("abort", resolve, { once: true }));
+      events.push("abort");
+      return success([]);
+    },
+    async dispatchPending() {
+      if (events.length === 0) return;
+      throw error;
+    }
+  }, {
+    waitForDispatch: async () => polling.promise,
+    closeStore: async () => {
+      events.push("close");
+      await assert.rejects(withNativeTelegramPoller({ codexHome, token }, () => assert.fail("lease released too early")), {
+        code: "TELEGRAM_POLLER_LOCKED"
+      });
+    }
+  });
+  await assert.rejects(running, { code: error.code });
+  assert.deepEqual(events, ["poll", "abort", "close"]);
+  await withNativeTelegramPoller({ codexHome, token }, () => {});
+});
+
 test("a malformed rate-limit delay does not trigger a retry or advance the durable cursor", async t => {
   const { codexHome } = fixture(t);
   let fetches = 0;

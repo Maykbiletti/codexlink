@@ -174,7 +174,8 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndp
         const outstanding = db.prepare(`SELECT p.update_id, p.payload, d.thread_id AS reserved_thread
           FROM pending p LEFT JOIN delivery d USING (update_id) WHERE d.turn_id IS NULL ORDER BY p.update_id`);
         for (const row of outstanding.iterate()) {
-          const entry = JSON.parse(row.payload);
+          let entry;
+          try { entry = JSON.parse(row.payload); } catch { throw fail("TELEGRAM_QUEUE_STATE_INVALID"); }
           if (entry?.updateId !== row.update_id) throw fail("TELEGRAM_QUEUE_STATE_INVALID");
           const { route } = router.restoreQueued(entry);
           if (route && !heads.has(route.sessionId)) heads.set(route.sessionId, { ...row, entry });
@@ -241,8 +242,8 @@ export async function runNativeTelegramQueue(options, dependencies) {
     // The ingress runner opens and closes this store while holding the bot's polling lease.
     readOffset: () => (queue = openQueue(DatabaseSync, options)).readOffset(),
     commitUpdate: input => queue.commitUpdate(input),
-    dispatchPending: router => queue.dispatchPending({
-      router, authorize: options.authorize, signal: options.signal, makeClient: dependencies?.makeClient
+    dispatchPending: options.dispatchEndpoint === undefined ? undefined : (router, signal) => queue.dispatchPending({
+      router, authorize: options.authorize, signal, makeClient: dependencies?.makeClient
     })
   }, { ...dependencies, closeStore: () => queue?.close() });
 }

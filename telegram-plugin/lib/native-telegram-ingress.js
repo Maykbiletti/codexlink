@@ -3,6 +3,8 @@ import { withNativeTelegramPoller } from "./native-telegram-poller.js";
 import { createNativeTelegramRouter } from "./native-telegram-routing.js";
 
 const fail = code => Object.assign(new Error(code), { code });
+const waitFor = (ms, signal) => sleep(ms, undefined, { signal });
+const dispatchRetryMs = 1000;
 
 async function buildEntry(update, authorize, router) {
   if (!Object.hasOwn(update, "message")) return undefined;
@@ -25,31 +27,31 @@ async function buildEntry(update, authorize, router) {
 
 export async function runNativeTelegramIngress({
   codexHome, token, signal, fetcher, deadline, bindings, retiredSessionIds,
-  readOffset, authorize, commitUpdate, dispatchPending = () => {}
-}, { wait = (ms, signal) => sleep(ms, undefined, { signal }), closeStore = () => {} } = {}) {
-  if ([readOffset, authorize, commitUpdate, dispatchPending, wait, closeStore].some(fn => typeof fn !== "function")) {
+  readOffset, authorize, commitUpdate, dispatchPending
+}, { wait = waitFor, waitForDispatch = waitFor, closeStore = () => {} } = {}) {
+  if ([readOffset, authorize, commitUpdate, wait, waitForDispatch, closeStore].some(fn => typeof fn !== "function") ||
+      (dispatchPending !== undefined && typeof dispatchPending !== "function")) {
     throw fail("TELEGRAM_INGRESS_HOST_INVALID");
   }
   const router = createNativeTelegramRouter(bindings, { retiredSessionIds });
   if (signal?.aborted) return;
 
-  const consume = async poll => {
-    let offset;
-    try {
-      offset = await readOffset();
-    } catch {
-      throw fail("TELEGRAM_INGRESS_OFFSET_READ_FAILED");
-    }
-    if (!Number.isSafeInteger(offset) || offset < 0) throw fail("TELEGRAM_INGRESS_OFFSET_INVALID");
+  const stop = dispatchPending ? new AbortController() : undefined;
+  const shutdown = stop ? AbortSignal.any(signal ? [signal, stop.signal] : [stop.signal]) : signal;
+  let dispatchWake;
+  let dispatchRequested = false;
+  const notifyDispatch = () => {
+    dispatchRequested = true;
+    dispatchWake?.abort();
+  };
+  const consume = async (poll, offset) => {
     let transportBackoffMs = 1000;
-    while (!signal?.aborted) {
-      await dispatchPending(router);
-      if (signal?.aborted) return;
+    while (!shutdown?.aborted) {
       let updates;
       try {
         updates = await poll(offset);
       } catch (error) {
-        if (signal?.aborted && error.code === "TELEGRAM_POLLER_CLOSED") return;
+        if (shutdown?.aborted && error.code === "TELEGRAM_POLLER_CLOSED") return;
         let delayMs;
         if (error.code === "TELEGRAM_POLL_RATE_LIMITED" && error.retryAfter !== undefined) {
           delayMs = error.retryAfter * 1000;
@@ -60,9 +62,9 @@ export async function runNativeTelegramIngress({
           throw error;
         }
         try {
-          await wait(delayMs, signal);
+          await wait(delayMs, shutdown);
         } catch {
-          if (signal?.aborted) return;
+          if (shutdown?.aborted) return;
           throw fail("TELEGRAM_INGRESS_WAIT_FAILED");
         }
         continue;
@@ -70,9 +72,9 @@ export async function runNativeTelegramIngress({
       transportBackoffMs = 1000;
 
       for (const update of updates) {
-        if (signal?.aborted) return;
+        if (shutdown?.aborted) return;
         const entry = await buildEntry(update, authorize, router);
-        if (signal?.aborted) return;
+        if (shutdown?.aborted) return;
         const nextOffset = update.update_id + 1;
         let persisted;
         try {
@@ -84,7 +86,45 @@ export async function runNativeTelegramIngress({
         if (persisted !== nextOffset) throw fail("TELEGRAM_INGRESS_COMMIT_UNCONFIRMED");
         offset = persisted;
       }
+      if (dispatchPending && updates.length) notifyDispatch();
     }
   };
-  await withNativeTelegramPoller({ codexHome, token, signal, fetcher, deadline }, poll => consume(poll).finally(closeStore));
+  const dispatch = async () => {
+    while (!shutdown.aborted) {
+      if (!dispatchRequested) {
+        const wake = new AbortController();
+        dispatchWake = wake;
+        try {
+          await waitForDispatch(dispatchRetryMs, AbortSignal.any([wake.signal, shutdown]));
+        } catch {
+          if (!wake.signal.aborted && !shutdown.aborted) throw fail("TELEGRAM_INGRESS_DISPATCH_WAIT_FAILED");
+        } finally {
+          dispatchWake = undefined;
+        }
+      }
+      if (shutdown.aborted) break;
+      dispatchRequested = false;
+      await dispatchPending(router, shutdown);
+    }
+  };
+  const run = async poll => {
+    let offset;
+    try {
+      offset = await readOffset();
+    } catch {
+      throw fail("TELEGRAM_INGRESS_OFFSET_READ_FAILED");
+    }
+    if (!Number.isSafeInteger(offset) || offset < 0) throw fail("TELEGRAM_INGRESS_OFFSET_INVALID");
+    if (!dispatchPending) return consume(poll, offset);
+
+    await dispatchPending(router, shutdown);
+    // Both workers share the lease: a hard failure stops its peer before the store can close.
+    let firstFailure;
+    const join = worker => worker.catch(error => {
+      firstFailure ??= { error };
+    }).finally(() => stop.abort());
+    await Promise.all([join(consume(poll, offset)), join(dispatch())]);
+    if (firstFailure) throw firstFailure.error;
+  };
+  await withNativeTelegramPoller({ codexHome, token, signal: shutdown, fetcher, deadline }, poll => run(poll).finally(closeStore));
 }

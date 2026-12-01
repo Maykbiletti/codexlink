@@ -24,7 +24,8 @@ const row = (message = direct, updateId = 7) => ({ state: "queued", route: { ...
 const accepted = { result: { turn: { id: turn, status: "inProgress" } } };
 const conflict = async () => ({ status: 409 });
 
-function bridge({ read = id => ({ result: { thread: { id, status: { type: "idle" } } } }), start = () => accepted, authorize = () => true } = {}) {
+function bridge({ read = id => ({ result: { thread: { id, status: { type: "idle" } } } }), start = () => accepted,
+  authorize = () => true, failStore } = {}) {
   const calls = [];
   const events = [];
   const receipts = new Map();
@@ -44,11 +45,13 @@ function bridge({ read = id => ({ result: { thread: { id, status: { type: "idle"
   const receiptStore = {
     reserve({ updateId, threadId }) {
       events.push("reserve");
+      if (failStore === "reserve") throw Object.assign(new Error("synthetic private path"), { code: "TELEGRAM_QUEUE_FILE_CHANGED" });
       if (receipts.has(updateId)) return false;
       receipts.set(updateId, { threadId });
       return true;
     },
     complete({ updateId, threadId, turnId }) {
+      if (failStore === "complete") throw new Error("synthetic private path");
       assert.deepEqual(receipts.get(updateId), { threadId });
       receipts.set(updateId, { threadId, turnId });
       events.push("complete");
@@ -99,6 +102,17 @@ test("does not send a second turn after an uncertain RPC result", async () => {
     assert.equal(await dispatch(row()), "already-reserved");
     assert.equal(calls.filter(([method]) => method === "turn/start").length, 1);
     assert.deepEqual(receipts.get(7), { threadId: dm });
+  }
+});
+
+test("receipt-store faults stop dispatch and expose only a fixed queue code", async () => {
+  for (const [failStore, code, starts] of [
+    ["reserve", "TELEGRAM_QUEUE_FILE_CHANGED", 0], ["complete", "TELEGRAM_QUEUE_RECEIPT_WRITE_FAILED", 1]
+  ]) {
+    const { dispatch, calls, events } = bridge({ failStore });
+    await assert.rejects(dispatch(row()), { code, message: code });
+    assert.equal(calls.filter(([method]) => method === "turn/start").length, starts);
+    assert.equal(events.at(-1), "close");
   }
 });
 
@@ -193,6 +207,21 @@ test("queue runner dispatches persisted rows in their own sessions and keeps an 
   });
 });
 
+test("malformed persisted payload stops the runner without exposing the payload or polling", { skip: !sqlite }, async t => {
+  const codexHome = mkdtempSync(join(tmpdir(), "codexlink-dispatch-corrupt-"));
+  t.after(() => rmSync(codexHome, { recursive: true, force: true }));
+  const opts = { codexHome, token, bindings, authorize: () => true };
+  await assert.rejects(runNativeTelegramQueue({ ...opts, initialOffset: 8, fetcher: conflict }),
+    { code: "TELEGRAM_POLLER_CONFLICT" });
+  const db = new sqlite.DatabaseSync(queueFile(codexHome));
+  try { db.prepare("INSERT INTO pending VALUES (7, ?, 0)").run("Private synthetic fixture; invalid JSON"); }
+  finally { db.close(); }
+  await assert.rejects(runNativeTelegramQueue({ ...opts, dispatchEndpoint: endpoint,
+    fetcher: () => assert.fail("integrity failure should prevent polling")
+  }, { makeClient: () => assert.fail("unverified entry should not reach Codex") }),
+  { code: "TELEGRAM_QUEUE_STATE_INVALID", message: "TELEGRAM_QUEUE_STATE_INVALID" });
+});
+
 for (const stage of ["before-reservation", "after-reservation", "after-acceptance"]) {
   test(`hard exit ${stage} cannot start a second turn after reopening the native queue`, { skip: !sqlite }, async t => {
     const codexHome = mkdtempSync(join(tmpdir(), "codexlink-dispatch-crash-"));
@@ -204,9 +233,15 @@ for (const stage of ["before-reservation", "after-reservation", "after-acceptanc
       await runNativeTelegramQueue({
         ...${JSON.stringify({ token, bindings, dispatchEndpoint: endpoint })}, codexHome: process.env.TEST_HOME,
         initialOffset: 7, authorize: () => true,
-        fetcher: async () => ({ status: 200, ok: true, json: async () => ({ ok: true, result: [
-          ${JSON.stringify({ update_id: 7, message: direct })}
-        ] }) })
+        fetcher: async (_url, request) => {
+          if (JSON.parse(request.body).offset !== 7) {
+            await new Promise(resolve => request.signal.addEventListener("abort", resolve, { once: true }));
+            return { status: 409 };
+          }
+          return { status: 200, ok: true, json: async () => ({ ok: true, result: [
+            ${JSON.stringify({ update_id: 7, message: direct })}
+          ] }) };
+        }
       }, { makeClient: () => ({ request(method, { threadId }) {
         if (method === "thread/read") {
           if (process.env.TEST_STAGE === "before-reservation") process.exit(79);
