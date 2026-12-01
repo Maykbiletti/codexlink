@@ -67,7 +67,9 @@ export function createNativeTelegramReplySender({
     if ([store?.reserve, store?.complete].some(fn => typeof fn !== "function")) throw fail("TELEGRAM_REPLY_STORE_INVALID");
     const candidate = await readReply({ entry, receipt, signal });
     if (candidate.status !== "candidate") return candidate.status;
-    const { payload } = candidate;
+    const text = candidate.payload.text.replace(/\r\n/g, "\n").trim();
+    if (!text) return "blocked";
+    const payload = Object.freeze({ ...candidate.payload, text });
     let length = 0;
     for (const _char of payload.text) if (++length > maxMessageCharacters) return "too-long";
 

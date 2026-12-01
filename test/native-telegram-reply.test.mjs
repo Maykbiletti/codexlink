@@ -169,6 +169,24 @@ test("send verifies the unchanged text, reserves before the network, and confirm
   assert.deepEqual(attempts.get(id), { updateId: 7, threadId: topic, turnId: id, messageId: 47 });
 });
 
+test("Telegram whitespace normalization precedes the length check, release, send, and exact confirmation", async () => {
+  const expected = "First line.\n  Indented line.";
+  const { send, events } = senderFixture({
+    final: `  ${" ".repeat(4096)}First line.\r\n  Indented line.\r\n `,
+    sendResponse: payload => botResponse({ ...payload, text: payload.text.replace(/\r\n/g, "\n").trim() })
+  });
+  assert.equal(await send(group), "sent");
+  assert.equal(events[0][1], expected);
+  assert.ok(events.filter(([event]) => event === "verify").every(([, text]) => text === expected));
+  assert.equal(events.find(([event]) => event === "send")[1].text, expected);
+
+  const changedEcho = senderFixture({ final: "\r\n  A plain answer.\r\n", sendResponse: payload => botResponse({
+    ...payload, text: `${payload.text}\n`
+  }) });
+  assert.equal(await changedEcho.send(group), "unconfirmed");
+  assert.equal(changedEcho.attempts.get(id).messageId, undefined);
+});
+
 test("blocks unverified release, expired receipt, and over-limit text before reservation", async () => {
   for (const [options, expectedEvents] of [
     [{ released: false }, ["release"]],
