@@ -24,7 +24,7 @@ export function createNativeTelegramReplyReader({
 }) {
   validateNativeTelegramDispatchEndpoint(endpoint);
   if ([router?.restoreQueued, router?.replyAddress, authorize, makeClient].some(fn => typeof fn !== "function")) {
-    throw new Error("TELEGRAM_REPLY_HOST_INVALID");
+    throw Object.assign(new Error("TELEGRAM_REPLY_HOST_INVALID"), { code: "TELEGRAM_REPLY_HOST_INVALID" });
   }
   // Both arguments must come from the same local queue row and its stored receipt, not from model output.
   return async ({ entry, receipt, signal }) => {

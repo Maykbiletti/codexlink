@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { runNativeTelegramQueue, withNativeTelegramQueueMaintenance } from "../telegram-plugin/lib/native-telegram-queue.js";
+import { inspectNativeTelegramRecovery, releaseNativeTelegramStaleLease } from "../telegram-plugin/lib/native-telegram-lease.js";
 import { createNativeTelegramReplyReader } from "../telegram-plugin/lib/native-telegram-reply.js";
 import { createNativeTelegramRouter } from "../telegram-plugin/lib/native-telegram-routing.js";
+import { createNativeTelegramReplySender } from "../telegram-plugin/lib/native-telegram-send.js";
 
 const endpoint = "ws://127.0.0.1:8123";
 const dm = "10000000-0000-4000-8000-000000000001";
@@ -11,8 +19,9 @@ const id = "01990000-0000-7000-8000-000000000001";
 const laterId = "01990000-0000-7000-8000-000000000002";
 const text = "authorized fixture";
 const answer = "A plain answer.";
-const router = createNativeTelegramRouter([{ scope: "dm:12", sessionId: dm }, { scope: "group:-50", sessionId: group },
-  { scope: "topic:-50:2", sessionId: topic }]);
+const bindings = [{ scope: "dm:12", sessionId: dm }, { scope: "group:-50", sessionId: group },
+  { scope: "topic:-50:2", sessionId: topic }];
+const router = createNativeTelegramRouter(bindings);
 const userItem = { type: "userMessage", content: [{ type: "text", text, text_elements: [] }] };
 const finalItem = { type: "agentMessage", phase: "final_answer", text: answer };
 const turn = { id, status: "completed", itemsView: "full", items: [userItem, { type: "commandExecution" }, finalItem] };
@@ -29,7 +38,7 @@ function queued(threadId) {
 
 function fixture({ snapshot = turn, authorize = () => true, wrongThread, older = false } = {}) {
   const calls = [];
-  const read = createNativeTelegramReplyReader({ router, endpoint, authorize, makeClient: address => {
+  const makeClient = address => {
     assert.equal(address, endpoint);
     return {
       async request(method, params, options) {
@@ -44,8 +53,9 @@ function fixture({ snapshot = turn, authorize = () => true, wrongThread, older =
       },
       close() { calls.push(["close"]); }
     };
-  } });
-  return { read, calls };
+  };
+  const read = createNativeTelegramReplyReader({ router, endpoint, authorize, makeClient });
+  return { read, calls, makeClient };
 }
 
 test("the reply candidate uses only the verified route, with no quote in a non-forum group", async () => {
@@ -95,4 +105,204 @@ test("incomplete or ambiguous turn material never yields a payload", async () =>
   const { read, calls } = fixture({ wrongThread: dm });
   assert.deepEqual(await read(queued(group)), { status: "blocked" });
   assert.deepEqual(calls.map(([method]) => method), ["thread/read", "close"]);
+});
+
+test("reply reader reports a fixed code for invalid host configuration", () => {
+  assert.throws(() => createNativeTelegramReplyReader({ endpoint }), { code: "TELEGRAM_REPLY_HOST_INVALID" });
+});
+
+const fakeToken = "123456789:synthetic_token_not_a_bot";
+const botResponse = payload => ({ ok: true, json: async () => ({ ok: true, result: {
+  chat: { id: payload.chat_id }, message_id: 47, text: payload.text,
+  ...(payload.message_thread_id && { is_topic_message: true, message_thread_id: payload.message_thread_id }),
+  ...(payload.reply_parameters && { reply_to_message: { message_id: payload.reply_parameters.message_id } })
+} }) });
+
+function senderFixture({ final = answer, released = true, verified = true, authorize = () => true, sendResponse = botResponse,
+  dispatchDeadline, attempts = new Map(), beforeReserve, beforeComplete } = {}) {
+  const { makeClient } = fixture({ snapshot: { ...turn, items: [userItem, { ...finalItem, text: final }] } });
+  const events = [];
+  const sender = createNativeTelegramReplySender({
+    router, endpoint, token: fakeToken, language: "en", authorize, makeClient, deadline: dispatchDeadline,
+    releaseResponse({ target_text, language, content_type }) {
+      events.push(["release", target_text, language, content_type]);
+      return { release_allowed: released, release_token: "mock-receipt" };
+    },
+    verifyResponse({ target_text, language, content_type, purpose, release_token }) {
+      events.push(["verify", target_text, language, content_type, purpose, release_token]);
+      return typeof verified === "function" ? verified() : verified;
+    },
+    fetcher: async (target, request) => {
+      assert.equal(target, `https://api.telegram.org/bot${fakeToken}/sendMessage`);
+      assert.equal(request.redirect, "error");
+      assert.equal(request.method, "POST");
+      const payload = JSON.parse(request.body);
+      events.push(["send", payload]);
+      return sendResponse(payload, request);
+    }
+  });
+  const store = {
+    reserve(claim) {
+      events.push(["reserve", claim]);
+      if (attempts.has(claim.turnId)) return false;
+      beforeReserve?.();
+      attempts.set(claim.turnId, claim);
+      return true;
+    },
+    complete(claim) {
+      events.push(["complete", claim]);
+      beforeComplete?.();
+      attempts.set(claim.turnId, claim);
+      return true;
+    }
+  };
+  return { send: (thread, signal) => sender({ ...queued(thread), store, signal }), events, attempts };
+}
+
+test("send verifies the unchanged text, reserves before the network, and confirms only the bound topic", async () => {
+  const { send, events, attempts } = senderFixture();
+  assert.equal(await send(topic), "sent");
+  assert.deepEqual(events.map(([event]) => event), ["release", "verify", "reserve", "verify", "send", "complete"]);
+  assert.deepEqual(events[1], ["verify", answer, "en", "prose", "response", "mock-receipt"]);
+  assert.deepEqual(events[4][1], { chat_id: -50, message_thread_id: 2, text: answer,
+    reply_parameters: { message_id: 31, allow_sending_without_reply: false }, link_preview_options: { is_disabled: true } });
+  assert.deepEqual(attempts.get(id), { updateId: 7, threadId: topic, turnId: id, messageId: 47 });
+});
+
+test("blocks unverified release, expired receipt, and over-limit text before reservation", async () => {
+  for (const [options, expectedEvents] of [
+    [{ released: false }, ["release"]],
+    [{ verified: false }, ["release", "verify"]],
+    [{ final: "\u{1f642}".repeat(4097) }, []]
+  ]) {
+    const { send, events } = senderFixture(options);
+    const result = await send(group);
+    assert.equal(result, options.final ? "too-long" : "release-blocked");
+    assert.deepEqual(events.map(([event]) => event), expectedEvents);
+  }
+  const { send } = senderFixture({ final: "\u{1f642}".repeat(4096) });
+  assert.equal(await send(group), "sent");
+});
+
+test("a mismatched return or transport failure leaves an attempt open with no second send on restart", async () => {
+  for (const sendResponse of [
+    () => { throw new Error("private response"); },
+    payload => botResponse({ ...payload, chat_id: -20 }),
+    payload => botResponse({ ...payload, message_thread_id: 3 }),
+    payload => botResponse({ ...payload, reply_parameters: { message_id: 19 } })
+  ]) {
+    const first = senderFixture({ sendResponse });
+    assert.equal(await first.send(topic), "unconfirmed");
+    assert.equal(first.attempts.get(id).messageId, undefined);
+    const restart = senderFixture({ attempts: first.attempts });
+    assert.equal(await restart.send(topic), "already-reserved");
+    assert.equal(restart.events.some(([event]) => event === "send"), false);
+  }
+});
+
+test("policy change during reservation and storage failure never start another send", async () => {
+  let allowed = true;
+  const revoked = senderFixture({ authorize: () => allowed, beforeReserve: () => { allowed = false; } });
+  assert.equal(await revoked.send(group), "unconfirmed");
+  assert.equal(revoked.events.at(-1)[0], "reserve");
+  let checks = 0;
+  const expired = senderFixture({ verified: () => ++checks === 1 });
+  assert.equal(await expired.send(group), "unconfirmed");
+  assert.deepEqual(expired.events.map(([event]) => event), ["release", "verify", "reserve", "verify"]);
+  const broken = senderFixture({ beforeComplete: () => { throw new Error("private sqlite path"); } });
+  await assert.rejects(broken.send(group), { code: "TELEGRAM_REPLY_RECEIPT_WRITE_FAILED" });
+  assert.equal(broken.attempts.get(id).messageId, undefined);
+});
+
+test("the send deadline also applies to the response body", { timeout: 5000 }, async () => {
+  const controller = new AbortController();
+  const { send, attempts } = senderFixture({ dispatchDeadline: () => controller.signal, sendResponse: (_payload, request) => ({
+    ok: true, json: () => new Promise((_resolve, reject) => {
+      request.signal.addEventListener("abort", () => reject(new Error("synthetic body timeout")), { once: true });
+      controller.abort();
+    })
+  }) });
+  assert.equal(await send(group), "unconfirmed");
+  assert.equal(attempts.get(id).messageId, undefined);
+});
+
+const sqlite = await import("node:sqlite").catch(() => undefined);
+test("an existing queue sends verified turns once, retains uncertainty across reopen and deletes both receipt types with payloads",
+  { skip: !sqlite }, async t => {
+  const codexHome = mkdtempSync(join(tmpdir(), "codexlink-native-send-"));
+  t.after(() => rmSync(codexHome, { recursive: true, force: true }));
+  const opts = { codexHome, token: fakeToken, bindings, authorize: () => true };
+  const conflict = async () => ({ status: 409 });
+  const updates = [group, dm].map((threadId, index) => ({ update_id: 7 + index, message: queued(threadId).entry.message }));
+  const readDb = visit => {
+    const digest = createHash("sha256").update(fakeToken).digest("hex");
+    const db = new sqlite.DatabaseSync(join(codexHome, "channels", "codexlink-telegram-native", digest, "queue.sqlite"), { readOnly: true });
+    try { return visit(db); } finally { db.close(); }
+  };
+  await assert.rejects(runNativeTelegramQueue({ ...opts, initialOffset: 7, fetcher: async (_url, req) =>
+    JSON.parse(req.body).offset === 7 ? { ok: true, json: async () => ({ ok: true, result: updates }) } : conflict()
+  }), { code: "TELEGRAM_POLLER_CONFLICT" });
+  const makeClient = () => ({
+    request(method, { threadId, itemsView }) {
+      const currentTurn = threadId === dm ? id : laterId;
+      if (method === "thread/read") return { result: { thread: { id: threadId, status: { type: "idle" } } } };
+      if (method === "turn/start") return { result: { turn: { id: currentTurn, status: "inProgress" } } };
+      assert.equal(method, "thread/turns/list");
+      return { result: { data: [{ ...turn, id: currentTurn, itemsView, items: itemsView === "full" ? turn.items : [] }] } };
+    },
+    close() {}
+  });
+  await assert.rejects(runNativeTelegramQueue({ ...opts, dispatchEndpoint: endpoint, fetcher: conflict }, { makeClient }),
+    { code: "TELEGRAM_POLLER_CONFLICT" });
+  assert.equal(readDb(db => db.prepare("PRAGMA user_version").get().user_version), 2);
+
+  const calls = [];
+  const replyPolicy = {
+    language: "en", releaseResponse: () => ({ release_allowed: true, release_token: "mock-receipt" }),
+    verifyResponse: ({ target_text }) => target_text === answer
+  };
+  const queueUrl = new URL("../telegram-plugin/lib/native-telegram-queue.js", import.meta.url).href;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { runNativeTelegramQueue } from ${JSON.stringify(queueUrl)};
+    const { dm, id, laterId, turn } = ${JSON.stringify({ dm, id, laterId, turn })};
+    await runNativeTelegramQueue({
+      ...${JSON.stringify({ token: fakeToken, bindings, dispatchEndpoint: endpoint })},
+      codexHome: process.env.TEST_HOME, authorize: () => true, fetcher: ${conflict},
+      replyPolicy: { language: "en", releaseResponse: () => ({ release_allowed: true, release_token: "mock-receipt" }),
+        verifyResponse: ({ target_text }) => target_text === ${JSON.stringify(answer)} }
+    }, { makeClient: ${makeClient}, sendFetcher: (_target, request) => {
+      const payload = JSON.parse(request.body);
+      if (payload.chat_id > 0) process.exit(79);
+      return (${botResponse})(payload);
+    } });
+  `], { env: { ...process.env, TEST_HOME: codexHome }, encoding: "utf8", timeout: 5000 });
+  assert.equal(child.status, 79, child.stderr);
+  const permit = inspectNativeTelegramRecovery(opts);
+  releaseNativeTelegramStaleLease(permit, { confirmed: true });
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(runNativeTelegramQueue({ ...opts, dispatchEndpoint: endpoint, replyPolicy, fetcher: conflict }, {
+      makeClient,
+      sendFetcher: (_target, request) => {
+        const payload = JSON.parse(request.body);
+        calls.push(payload.chat_id);
+        return botResponse(payload);
+      }
+    }), { code: "TELEGRAM_POLLER_CONFLICT" });
+  }
+  assert.deepEqual(calls, []);
+  readDb(db => {
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 3);
+    assert.deepEqual(db.prepare("SELECT update_id, turn_id, message_id FROM outbound ORDER BY update_id").all().map(row => Object.values(row)),
+      [[7, laterId, 47], [8, id, null]]);
+    assert.equal(db.prepare("SELECT next_offset FROM cursor").get().next_offset, 9);
+  });
+  await withNativeTelegramQueueMaintenance(opts, { readOnly: false }, queue => {
+    const status = queue.snapshot();
+    assert.equal(queue.clearPending(status.offset, status.count), 2);
+  });
+  readDb(db => {
+    assert.equal(db.prepare("SELECT count(*) AS count FROM outbound").get().count, 0);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM delivery").get().count, 0);
+    assert.equal(db.prepare("SELECT next_offset FROM cursor").get().next_offset, 9);
+  });
 });

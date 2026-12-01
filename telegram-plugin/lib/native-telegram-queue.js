@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 import { createNativeTelegramDispatcher, validateNativeTelegramDispatchEndpoint } from "./native-telegram-dispatch.js";
 import { runNativeTelegramIngress } from "./native-telegram-ingress.js";
 import { acquireNativeTelegramPollerLease } from "./native-telegram-lease.js";
+import { createNativeTelegramReplySender, validateNativeTelegramReplyPolicy } from "./native-telegram-send.js";
 
 const fail = code => Object.assign(new Error(code), { code });
 const offsetValid = value => Number.isSafeInteger(value) && value >= 0;
@@ -11,6 +12,12 @@ const applicationId = 0x434c5451;
 const cursorSchema = "CREATE TABLE cursor (id INTEGER PRIMARY KEY CHECK(id = 1), next_offset INTEGER NOT NULL CHECK(next_offset >= 0)) STRICT";
 const pendingSchema = "CREATE TABLE pending (update_id INTEGER PRIMARY KEY CHECK(update_id >= 0), payload TEXT NOT NULL, received_at INTEGER NOT NULL) STRICT";
 const deliverySchema = "CREATE TABLE delivery (update_id INTEGER PRIMARY KEY REFERENCES pending(update_id) ON DELETE CASCADE, thread_id TEXT NOT NULL, turn_id TEXT) STRICT";
+const outboundSchema = "CREATE TABLE outbound (update_id INTEGER PRIMARY KEY REFERENCES delivery(update_id) ON DELETE CASCADE, turn_id TEXT NOT NULL UNIQUE, attempted_at INTEGER NOT NULL, message_id INTEGER CHECK(message_id > 0)) STRICT";
+const schemas = new Map([
+  [1, [cursorSchema, pendingSchema]],
+  [2, [cursorSchema, deliverySchema, pendingSchema]],
+  [3, [cursorSchema, deliverySchema, outboundSchema, pendingSchema, null]]
+]);
 const fileKeys = ["file_id", "file_unique_id", "file_name", "mime_type", "file_size"];
 const fileKinds = ["document", "video", "animation", "voice", "audio", "video_note", "sticker"];
 
@@ -45,7 +52,7 @@ function safePath(path, directory, optional = false) {
   return stat;
 }
 
-function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndpoint }, { maintenance = false, readOnly = false } = {}) {
+function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndpoint, replyPolicy }, { maintenance = false, readOnly = false } = {}) {
   const home = realpathSync.native(codexHome);
   const digest = createHash("sha256").update(token).digest("hex");
   const dirs = [join(home, "channels"), join(home, "channels", "codexlink-telegram-native")];
@@ -94,15 +101,19 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndp
     }
     const schema = db.prepare("SELECT sql FROM sqlite_schema ORDER BY name").all().map(row => row.sql);
     const version = db.prepare("PRAGMA user_version").get().user_version;
-    const expectedSchema = version === 1 ? [cursorSchema, pendingSchema] : [cursorSchema, deliverySchema, pendingSchema];
+    const expectedSchema = schemas.get(version);
     if (db.prepare("PRAGMA application_id").get().application_id !== applicationId ||
-        ![1, 2].includes(version) || schema.length !== expectedSchema.length ||
+        !expectedSchema || schema.length !== expectedSchema.length ||
         expectedSchema.some((expected, index) => schema[index] !== expected) ||
         db.prepare("PRAGMA foreign_keys").get().foreign_keys !== 1) {
       throw fail("TELEGRAM_QUEUE_SCHEMA_INVALID");
     }
-    if (dispatchEndpoint !== undefined && version === 1) {
-      db.exec(`BEGIN IMMEDIATE; ${deliverySchema}; PRAGMA user_version = 2;`);
+    const targetVersion = replyPolicy === undefined ? (dispatchEndpoint === undefined ? 1 : 2) : 3;
+    if (targetVersion > version) {
+      db.exec("BEGIN IMMEDIATE");
+      if (version === 1) db.exec(deliverySchema);
+      if (targetVersion === 3) db.exec(outboundSchema);
+      db.exec(targetVersion === 3 ? "PRAGMA user_version = 3" : "PRAGMA user_version = 2");
       validateFile();
       db.exec("COMMIT");
     }
@@ -140,6 +151,7 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndp
     }
     const updateCursor = db.prepare("UPDATE cursor SET next_offset = ? WHERE id = 1 AND next_offset = ?");
     const insert = db.prepare("INSERT INTO pending (update_id, payload, received_at) VALUES (?, ?, ?)");
+    const deferredReplies = new Set();
     function transaction(write) {
       validateFile();
       db.exec("BEGIN IMMEDIATE");
@@ -152,6 +164,12 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndp
         try { db.exec("ROLLBACK"); } catch { /* Do not retry an uncertain commit. */ }
         throw error;
       }
+    }
+    function decodePending(row) {
+      let entry;
+      try { entry = JSON.parse(row.payload); } catch { throw fail("TELEGRAM_QUEUE_STATE_INVALID"); }
+      if (entry?.updateId !== row.update_id) throw fail("TELEGRAM_QUEUE_STATE_INVALID");
+      return entry;
     }
     return {
       readOffset() {
@@ -174,9 +192,7 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndp
         const outstanding = db.prepare(`SELECT p.update_id, p.payload, d.thread_id AS reserved_thread
           FROM pending p LEFT JOIN delivery d USING (update_id) WHERE d.turn_id IS NULL ORDER BY p.update_id`);
         for (const row of outstanding.iterate()) {
-          let entry;
-          try { entry = JSON.parse(row.payload); } catch { throw fail("TELEGRAM_QUEUE_STATE_INVALID"); }
-          if (entry?.updateId !== row.update_id) throw fail("TELEGRAM_QUEUE_STATE_INVALID");
+          const entry = decodePending(row);
           const { route } = router.restoreQueued(entry);
           if (route && !heads.has(route.sessionId)) heads.set(route.sessionId, { ...row, entry });
         }
@@ -202,6 +218,45 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndp
               return complete.run(turnId, updateId, threadId).changes === 1;
             })
           } })(row.entry);
+        }
+      },
+      async sendPending({ router, authorize, signal, makeClient, sendFetcher, sendDeadline }) {
+        if (replyPolicy === undefined || signal?.aborted) return;
+        const { language, releaseResponse, verifyResponse } = replyPolicy;
+        const send = createNativeTelegramReplySender({ router, endpoint: dispatchEndpoint, authorize, token, language,
+          releaseResponse, verifyResponse, makeClient, fetcher: sendFetcher, deadline: sendDeadline });
+        validateFile();
+        const candidates = db.prepare(`SELECT d.update_id, d.thread_id, d.turn_id, p.payload
+          FROM delivery d JOIN pending p USING (update_id)
+          WHERE d.turn_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM outbound o WHERE o.update_id = d.update_id OR o.turn_id = d.turn_id
+          ) ORDER BY d.update_id`).all();
+        const current = db.prepare("SELECT d.thread_id, d.turn_id, p.payload FROM delivery d JOIN pending p USING (update_id) WHERE d.update_id = ?");
+        const reserve = db.prepare("INSERT INTO outbound (update_id, turn_id, attempted_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING");
+        const complete = db.prepare("UPDATE outbound SET message_id = ? WHERE update_id = ? AND turn_id = ? AND message_id IS NULL");
+        for (const row of candidates) {
+          if (signal?.aborted) break;
+          if (deferredReplies.has(row.update_id)) continue;
+          function checkClaim({ updateId, threadId, turnId }) {
+            const latest = current.get(updateId);
+            if (updateId !== row.update_id || latest?.thread_id !== threadId || latest?.turn_id !== turnId || latest?.payload !== row.payload) {
+              throw fail("TELEGRAM_QUEUE_STATE_INVALID");
+            }
+          }
+          const outcome = await send({
+            entry: decodePending(row), receipt: { updateId: row.update_id, threadId: row.thread_id, turnId: row.turn_id }, signal,
+            store: {
+              reserve: claim => transaction(() => {
+                checkClaim(claim);
+                return reserve.run(claim.updateId, claim.turnId, Date.now()).changes === 1;
+              }),
+              complete: claim => transaction(() => {
+                checkClaim(claim);
+                return complete.run(claim.messageId, claim.updateId, claim.turnId).changes === 1;
+              })
+            }
+          });
+          if (["blocked", "release-blocked", "too-long"].includes(outcome)) deferredReplies.add(row.update_id);
         }
       },
       close: () => db.close()
@@ -236,14 +291,20 @@ export async function withNativeTelegramQueueMaintenance(config, { readOnly }, v
 export async function runNativeTelegramQueue(options, dependencies) {
   if (options.initialOffset !== undefined && !offsetValid(options.initialOffset)) throw fail("TELEGRAM_QUEUE_INITIAL_OFFSET_INVALID");
   if (options.dispatchEndpoint !== undefined) validateNativeTelegramDispatchEndpoint(options.dispatchEndpoint);
+  if (options.replyPolicy !== undefined) {
+    if (options.dispatchEndpoint === undefined || !options.replyPolicy) throw fail("TELEGRAM_REPLY_RELEASE_POLICY_INVALID");
+    validateNativeTelegramReplyPolicy(options.replyPolicy);
+  }
   const DatabaseSync = await sqliteDatabase();
   let queue;
   await runNativeTelegramIngress({ ...options,
     // The ingress runner opens and closes this store while holding the bot's polling lease.
     readOffset: () => (queue = openQueue(DatabaseSync, options)).readOffset(),
     commitUpdate: input => queue.commitUpdate(input),
-    dispatchPending: options.dispatchEndpoint === undefined ? undefined : (router, signal) => queue.dispatchPending({
-      router, authorize: options.authorize, signal, makeClient: dependencies?.makeClient
-    })
+    dispatchPending: options.dispatchEndpoint === undefined ? undefined : async (router, signal) => {
+      const callbacks = { router, authorize: options.authorize, signal, makeClient: dependencies?.makeClient };
+      await queue.dispatchPending(callbacks);
+      await queue.sendPending({ ...callbacks, sendFetcher: dependencies?.sendFetcher, sendDeadline: dependencies?.sendDeadline });
+    }
   }, { ...dependencies, closeStore: () => queue?.close() });
 }
