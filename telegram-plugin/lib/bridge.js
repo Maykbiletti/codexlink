@@ -2,6 +2,7 @@ import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, re
 import { basename, extname, join } from "node:path";
 import { getActiveTurnIdOverWs, listLoadedThreadsOverWs, readThreadOverWs } from "./app-server-client.js";
 import { loadConfig } from "./env.js";
+import { isNativeTelegramManaged, requireLegacyTelegramAccess } from "./native-telegram-mode.js";
 import { injectIntoThread, isAddressOnlyPing } from "./codex.js";
 import { downloadFileBuffer, getFileInfo, getUpdates, sendChatAction, sendMessage } from "./telegram.js";
 import { appendJsonl, appendLog, defaultState, loadJson, nowIso, readTail, saveJson } from "./storage.js";
@@ -3015,6 +3016,7 @@ async function resolveActiveThreadId(config, state, preferredThreadId, options =
 
 export function bridgeStatus() {
   const config = loadConfig();
+  if (isNativeTelegramManaged(config)) return { ok: true, status: "native-managed" };
   const state = loadState(config);
   const runtimeOwner = getRuntimeOwner(config);
   const parkedAmbient = parkExpiredAmbientQueueEntriesInPlace(config, state.queue || []);
@@ -3179,7 +3181,7 @@ async function sendOutboundChunks(config, state, options) {
 }
 
 export function bindCurrentThread(threadId) {
-  const config = loadConfig();
+  const config = requireLegacyTelegramAccess(loadConfig());
   const state = loadState(config);
   const resolved = (threadId || process.env.CODEX_THREAD_ID || config.currentThreadId || "").trim();
   if (!resolved) {
@@ -3195,7 +3197,7 @@ export function bindCurrentThread(threadId) {
 }
 
 export async function pollOnce() {
-  const config = loadConfig();
+  const config = requireLegacyTelegramAccess(loadConfig());
   const state = loadState(config);
   const parkedAmbientAtStart = parkExpiredAmbientQueueEntriesInPlace(config, state.queue || []);
   if (parkedAmbientAtStart > 0) {
@@ -3297,7 +3299,7 @@ export async function pollOnce() {
 }
 
 export async function consumeTeamRelayOnce() {
-  const config = loadConfig();
+  const config = requireLegacyTelegramAccess(loadConfig());
   const state = loadState(config);
   const delta = await readTeamRelayDelta(config);
   if (delta.disabled) {
@@ -3668,7 +3670,7 @@ function enqueueCatchupTurnIfNeeded(config, state, sourceEntry) {
 }
 
 export async function injectNext(threadId, options = {}) {
-  const config = loadConfig();
+  const config = requireLegacyTelegramAccess(loadConfig());
   const state = loadState(config);
   const recoveredInjecting = recoverStaleInjectingEntriesInPlace(state.queue || []);
   const reclassified = reclassifyQueuedEntriesInPlace(config, state.queue || []);
@@ -4032,7 +4034,7 @@ export async function injectNext(threadId, options = {}) {
 }
 
 export async function relayRepliesOnce() {
-  const config = loadConfig();
+  const config = requireLegacyTelegramAccess(loadConfig());
   scheduleMnemoOutboundRetryDrain(config);
   const state = loadState(config);
   const parkedAmbient = parkExpiredAmbientQueueEntriesInPlace(config, state.queue || []);
@@ -4327,7 +4329,7 @@ export async function relayRepliesOnce() {
 }
 
 export async function reply(text, options = {}) {
-  const config = loadConfig();
+  const config = requireLegacyTelegramAccess(loadConfig());
   const state = loadState(config);
   const lastInbound = state.lastInbound;
   const chatId = String(options.chatId || lastInbound?.chatId || config.allowedChatId || "").trim();

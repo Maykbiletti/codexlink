@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { appendLog } from "./storage.js";
+import { isNativeTelegramManaged } from "./native-telegram-mode.js";
 import { teamRelayConsumes } from "./team-relay.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -191,6 +192,9 @@ function ensureSidecar(scriptName, pidFile, stdoutFile, stderrFile, config, opti
 }
 
 export function ensureBackgroundSidecars(config) {
+  if (isNativeTelegramManaged(config)) {
+    return { ok: true, enabled: false, reason: "native_managed" };
+  }
   if (config.pluginMode !== "plugin") {
     return { ok: true, enabled: false, reason: "plugin_mode_not_enabled" };
   }

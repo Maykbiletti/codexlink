@@ -164,9 +164,7 @@ export class AppServerClient {
     });
 
     const initId = String(this.nextId++);
-    const initPromise = this._waitForResponse(initId);
-    await this._sendRaw(buildInitializeRequest(Number(initId)));
-    const initializeResponse = await initPromise;
+    const initializeResponse = await this._sendRequest(initId, buildInitializeRequest(Number(initId)));
     if (!initializeResponse?.result) {
       throw makeError("App-server initialize returned no result.");
     }
@@ -176,7 +174,13 @@ export class AppServerClient {
   }
 
   async request(method, params, options = {}) {
-    await this.connect();
+    if (options.requireConnected) {
+      if (!this.connected || this.socket?.readyState !== WebSocket.OPEN) {
+        throw makeError("App-server websocket closed before request.");
+      }
+    } else {
+      await this.connect();
+    }
     const id = String(this.nextId++);
     const payload = {
       jsonrpc: "2.0",
@@ -185,9 +189,17 @@ export class AppServerClient {
       params
     };
 
-    const responsePromise = this._waitForResponse(id, options.timeoutMs);
-    await this._sendRaw(payload);
-    return responsePromise;
+    return this._sendRequest(id, payload, options.timeoutMs);
+  }
+
+  async _sendRequest(id, payload, timeoutMs) {
+    try {
+      const [response] = await Promise.all([this._waitForResponse(id, timeoutMs), this._sendRaw(payload)]);
+      return response;
+    } finally {
+      clearTimeout(this.pending.get(id)?.timer);
+      this.pending.delete(id);
+    }
   }
 
   async close() {

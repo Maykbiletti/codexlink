@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { relayRepliesOnce } from "./lib/bridge.js";
+import { isLegacyTelegramAccessError } from "./lib/native-telegram-mode.js";
 import { isCurrentSidecarPid } from "./lib/singleton.js";
 
 const intervalMs = Number.parseInt(process.env.BLUN_TELEGRAM_REPLY_INTERVAL_MS || "1500", 10) || 1500;
@@ -28,6 +29,10 @@ async function main() {
         console.log(JSON.stringify({ ts: new Date().toISOString(), kind: "reply", result }));
       }
     } catch (error) {
+      if (isLegacyTelegramAccessError(error)) {
+        console.error(error.code);
+        break;
+      }
       console.error(JSON.stringify({
         ts: new Date().toISOString(),
         kind: "error",
