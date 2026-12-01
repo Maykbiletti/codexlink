@@ -5,8 +5,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { runNativeTelegramQueue, withNativeTelegramQueueMaintenance } from "../telegram-plugin/lib/native-telegram-queue.js";
-import { inspectNativeTelegramRecovery, releaseNativeTelegramStaleLease } from "../telegram-plugin/lib/native-telegram-lease.js";
+import { replyToNativeTelegramStoredTurn, runNativeTelegramQueue, withNativeTelegramQueueMaintenance } from "../telegram-plugin/lib/native-telegram-queue.js";
+import { acquireNativeTelegramPollerLease, inspectNativeTelegramRecovery, releaseNativeTelegramStaleLease } from "../telegram-plugin/lib/native-telegram-lease.js";
 import { createNativeTelegramReplyReader } from "../telegram-plugin/lib/native-telegram-reply.js";
 import { createNativeTelegramRouter } from "../telegram-plugin/lib/native-telegram-routing.js";
 import { createNativeTelegramReplySender } from "../telegram-plugin/lib/native-telegram-send.js";
@@ -245,6 +245,65 @@ test("the send deadline also applies to the response body", { timeout: 5000 }, a
 });
 
 const sqlite = await import("node:sqlite").catch(() => undefined);
+test("manual and automatic replies share verified routing and one durable attempt for each turn", { skip: !sqlite }, async t => {
+  const codexHome = mkdtempSync(join(tmpdir(), "codexlink-native-manual-"));
+  t.after(() => rmSync(codexHome, { recursive: true, force: true }));
+  const opts = { codexHome, token: fakeToken, bindings, authorize: () => true };
+  const conflict = async () => ({ status: 409 });
+  const updates = [group, dm].map((threadId, index) => ({ update_id: 7 + index, message: queued(threadId).entry.message }));
+  const replyPolicy = {
+    language: "en", releaseResponse: () => ({ release_allowed: true, release_token: "mock-receipt" }),
+    verifyResponse: ({ target_text }) => target_text === answer
+  };
+  const dispatchOpts = { ...opts, dispatchEndpoint: endpoint };
+  const noPoll = () => assert.fail("manual replies must not poll Telegram");
+  const sendOpts = { ...dispatchOpts, replyPolicy, fetcher: noPoll };
+  const manual = updateId => ({ updateId, confirmed: true });
+  await assert.rejects(runNativeTelegramQueue({ ...opts, initialOffset: 7, fetcher: async (_url, req) =>
+    JSON.parse(req.body).offset === 7 ? { ok: true, json: async () => ({ ok: true, result: updates }) } : conflict()
+  }), { code: "TELEGRAM_POLLER_CONFLICT" });
+  let mixed = false;
+  const calls = [];
+  const deps = {
+    makeClient: () => ({
+      request(method, { threadId, itemsView }) {
+        const currentTurn = threadId === group ? id : laterId;
+        if (method === "thread/read") return { result: { thread: { id: threadId, status: { type: "idle" } } } };
+        if (method === "turn/start") return { result: { turn: { id: currentTurn, status: "inProgress" } } };
+        assert.equal(method, "thread/turns/list");
+        return { result: { data: [{ ...turn, id: currentTurn, itemsView, items: itemsView === "full"
+          ? (mixed ? [userItem, userItem, finalItem] : turn.items) : [] }] } };
+      },
+      close() {}
+    }),
+    sendFetcher: (_target, request) => {
+      const payload = JSON.parse(request.body);
+      calls.push(payload.chat_id);
+      return botResponse(payload);
+    }
+  };
+  assert.equal(await replyToNativeTelegramStoredTurn(sendOpts, manual(7), deps), "no-confirmed-turn");
+  await assert.rejects(runNativeTelegramQueue({ ...dispatchOpts, fetcher: conflict }, deps), { code: "TELEGRAM_POLLER_CONFLICT" });
+  for (const request of [{ updateId: 7 }, { ...manual(7), chatId: 12 }, { ...manual(7), text: "override" },
+    { ...manual(7), get link() { assert.fail("must not read any extra fields"); } }, { ...manual(7), route: { id: 12 } }]) {
+    await assert.rejects(replyToNativeTelegramStoredTurn(sendOpts, request, deps), { code: "TELEGRAM_REPLY_MANUAL_REQUEST_INVALID" });
+  }
+  const release = acquireNativeTelegramPollerLease(opts, { initialize: false });
+  try {
+    await assert.rejects(replyToNativeTelegramStoredTurn(sendOpts, manual(7), deps), { code: "TELEGRAM_POLLER_LOCKED" });
+  } finally { release(); }
+  mixed = true;
+  assert.equal(await replyToNativeTelegramStoredTurn(sendOpts, manual(7), deps), "blocked");
+  mixed = false;
+  assert.deepEqual(calls, []);
+  assert.equal(await replyToNativeTelegramStoredTurn(sendOpts, manual(7), deps), "sent");
+  assert.deepEqual(calls, [-50]);
+  await assert.rejects(runNativeTelegramQueue({ ...sendOpts, fetcher: conflict }, deps), { code: "TELEGRAM_POLLER_CONFLICT" });
+  assert.deepEqual(calls, [-50, 12]);
+  assert.equal(await replyToNativeTelegramStoredTurn(sendOpts, manual(8), deps), "already-reserved");
+  assert.deepEqual(calls, [-50, 12]);
+});
+
 test("an existing queue sends verified turns once, retains uncertainty across reopen and deletes both receipt types with payloads",
   { skip: !sqlite }, async t => {
   const codexHome = mkdtempSync(join(tmpdir(), "codexlink-native-send-"));
@@ -297,6 +356,15 @@ test("an existing queue sends verified turns once, retains uncertainty across re
   assert.equal(child.status, 79, child.stderr);
   const permit = inspectNativeTelegramRecovery(opts);
   releaseNativeTelegramStaleLease(permit, { confirmed: true });
+  const reservedCalls = [];
+  const unexpected = () => { reservedCalls.push(true); };
+  for (const updateId of [7, 8]) {
+    assert.equal(await replyToNativeTelegramStoredTurn(
+      { ...opts, dispatchEndpoint: endpoint, replyPolicy, fetcher: unexpected },
+      { updateId, confirmed: true }, { makeClient: unexpected, sendFetcher: unexpected }
+    ), "already-reserved");
+  }
+  assert.deepEqual(reservedCalls, []);
   for (let i = 0; i < 2; i++) {
     await assert.rejects(runNativeTelegramQueue({ ...opts, dispatchEndpoint: endpoint, replyPolicy, fetcher: conflict }, {
       makeClient,

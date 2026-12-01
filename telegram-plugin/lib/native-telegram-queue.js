@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 import { createNativeTelegramDispatcher, validateNativeTelegramDispatchEndpoint } from "./native-telegram-dispatch.js";
 import { runNativeTelegramIngress } from "./native-telegram-ingress.js";
 import { acquireNativeTelegramPollerLease } from "./native-telegram-lease.js";
+import { createNativeTelegramRouter } from "./native-telegram-routing.js";
 import { createNativeTelegramReplySender, validateNativeTelegramReplyPolicy } from "./native-telegram-send.js";
 
 const fail = code => Object.assign(new Error(code), { code });
@@ -220,22 +221,33 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndp
           } })(row.entry);
         }
       },
-      async sendPending({ router, authorize, signal, makeClient, sendFetcher, sendDeadline }) {
-        if (replyPolicy === undefined || signal?.aborted) return;
+      async sendPending({ router, authorize, signal, makeClient, sendFetcher, sendDeadline }, requestedUpdateId) {
+        if (replyPolicy === undefined) return;
+        if (signal?.aborted) return "stopped";
         const { language, releaseResponse, verifyResponse } = replyPolicy;
         const send = createNativeTelegramReplySender({ router, endpoint: dispatchEndpoint, authorize, token, language,
           releaseResponse, verifyResponse, makeClient, fetcher: sendFetcher, deadline: sendDeadline });
         validateFile();
-        const candidates = db.prepare(`SELECT d.update_id, d.thread_id, d.turn_id, p.payload
-          FROM delivery d JOIN pending p USING (update_id)
-          WHERE d.turn_id IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM outbound o WHERE o.update_id = d.update_id OR o.turn_id = d.turn_id
-          ) ORDER BY d.update_id`).all();
+        const select = `SELECT d.update_id, d.thread_id, d.turn_id, p.payload
+          FROM delivery d JOIN pending p USING (update_id) WHERE d.turn_id IS NOT NULL`;
+        let candidates;
+        if (requestedUpdateId !== undefined) {
+          const row = db.prepare(`${select} AND d.update_id = ?`).get(requestedUpdateId);
+          if (!row) return "no-confirmed-turn";
+          if (db.prepare("SELECT 1 FROM outbound WHERE update_id = ? OR turn_id = ?").get(row.update_id, row.turn_id)) {
+            return "already-reserved";
+          }
+          candidates = [row];
+        } else {
+          candidates = db.prepare(`${select} AND NOT EXISTS (
+              SELECT 1 FROM outbound o WHERE o.update_id = d.update_id OR o.turn_id = d.turn_id
+            ) ORDER BY d.update_id`).all();
+        }
         const current = db.prepare("SELECT d.thread_id, d.turn_id, p.payload FROM delivery d JOIN pending p USING (update_id) WHERE d.update_id = ?");
         const reserve = db.prepare("INSERT INTO outbound (update_id, turn_id, attempted_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING");
         const complete = db.prepare("UPDATE outbound SET message_id = ? WHERE update_id = ? AND turn_id = ? AND message_id IS NULL");
         for (const row of candidates) {
-          if (signal?.aborted) break;
+          if (signal?.aborted) return "stopped";
           if (deferredReplies.has(row.update_id)) continue;
           function checkClaim({ updateId, threadId, turnId }) {
             const latest = current.get(updateId);
@@ -256,6 +268,7 @@ function openQueue(DatabaseSync, { codexHome, token, initialOffset, dispatchEndp
               })
             }
           });
+          if (requestedUpdateId !== undefined) return outcome;
           if (["blocked", "release-blocked", "too-long"].includes(outcome)) deferredReplies.add(row.update_id);
         }
       },
@@ -271,6 +284,40 @@ async function sqliteDatabase() {
   const { DatabaseSync } = await import("node:sqlite").catch(() => ({}));
   if (!DatabaseSync) throw fail("TELEGRAM_QUEUE_SQLITE_UNAVAILABLE");
   return DatabaseSync;
+}
+
+function validateQueueReplyPolicy({ dispatchEndpoint, replyPolicy }) {
+  if (dispatchEndpoint === undefined || !replyPolicy) throw fail("TELEGRAM_REPLY_RELEASE_POLICY_INVALID");
+  validateNativeTelegramDispatchEndpoint(dispatchEndpoint);
+  validateNativeTelegramReplyPolicy(replyPolicy);
+}
+
+// For a trusted operator entrypoint, not a model-facing reply tool. This never starts a poller.
+export async function replyToNativeTelegramStoredTurn(options, request, dependencies) {
+  const getValue = name => Object.getOwnPropertyDescriptor(request, name)?.value;
+  if (!request || Object.getPrototypeOf(request) !== Object.prototype || Reflect.ownKeys(request).length !== 2 ||
+      getValue("confirmed") !== true || !offsetValid(getValue("updateId")) || options.initialOffset !== undefined) {
+    throw fail("TELEGRAM_REPLY_MANUAL_REQUEST_INVALID");
+  }
+  const updateId = getValue("updateId");
+  validateQueueReplyPolicy(options);
+  const router = createNativeTelegramRouter(options.bindings, { retiredSessionIds: options.retiredSessionIds });
+  if (options.signal?.aborted) return "stopped";
+  const DatabaseSync = await sqliteDatabase();
+  const release = acquireNativeTelegramPollerLease(options, { initialize: false });
+  let queue;
+  try {
+    queue = openQueue(DatabaseSync, options);
+    return await queue.sendPending({
+      router, authorize: options.authorize, signal: options.signal, makeClient: dependencies?.makeClient,
+      sendFetcher: dependencies?.sendFetcher, sendDeadline: dependencies?.sendDeadline
+    }, updateId);
+  } catch (error) {
+    if (typeof error?.code === "string" && /^TELEGRAM_(?:QUEUE|REPLY)_[A-Z_]+$/.test(error.code)) throw fail(error.code);
+    throw fail("TELEGRAM_REPLY_MANUAL_IO_FAILED");
+  } finally {
+    try { queue?.close(); } finally { release(); }
+  }
 }
 
 export async function withNativeTelegramQueueMaintenance(config, { readOnly }, visit) {
@@ -290,11 +337,8 @@ export async function withNativeTelegramQueueMaintenance(config, { readOnly }, v
 
 export async function runNativeTelegramQueue(options, dependencies) {
   if (options.initialOffset !== undefined && !offsetValid(options.initialOffset)) throw fail("TELEGRAM_QUEUE_INITIAL_OFFSET_INVALID");
-  if (options.dispatchEndpoint !== undefined) validateNativeTelegramDispatchEndpoint(options.dispatchEndpoint);
-  if (options.replyPolicy !== undefined) {
-    if (options.dispatchEndpoint === undefined || !options.replyPolicy) throw fail("TELEGRAM_REPLY_RELEASE_POLICY_INVALID");
-    validateNativeTelegramReplyPolicy(options.replyPolicy);
-  }
+  if (options.replyPolicy !== undefined) validateQueueReplyPolicy(options);
+  else if (options.dispatchEndpoint !== undefined) validateNativeTelegramDispatchEndpoint(options.dispatchEndpoint);
   const DatabaseSync = await sqliteDatabase();
   let queue;
   await runNativeTelegramIngress({ ...options,
