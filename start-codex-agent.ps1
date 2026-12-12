@@ -3,6 +3,7 @@ param(
   [string]$Agent,
 
   [string]$Prompt = "",
+  [string]$ResumeSession = "",
   [string]$Workspace = "",
   [ValidateSet("inherit", "plugin", "off")]
   [string]$TelegramMode = "inherit",
@@ -483,6 +484,22 @@ if ($telegramStateDir) {
   [void](Ensure-TeamRelayDefaults -Values $telegramExistingEnv -DefaultFile $telegramDefaultTeamRelayFile)
 }
 
+$nativeFrontend = Join-Path $runtimeRoot 'bin\codexlink-tui.exe'
+$menuHelper = Join-Path $runtimeRoot 'bin\codexlink-telegram.ps1'
+$menuFile = Join-Path $telegramStateDir 'telegram-menu.json'
+$useNativeMenu = $TelegramMode -eq 'plugin' -and (Test-Path -LiteralPath $nativeFrontend -PathType Leaf) -and (Test-Path -LiteralPath $menuHelper -PathType Leaf)
+$menuManaged = (Test-Path -LiteralPath $menuFile) -or ($useNativeMenu -and
+    !$telegramExistingEnv["BLUN_TELEGRAM_BOT_TOKEN"] -and !$telegramExistingEnv["TELEGRAM_BOT_TOKEN"])
+function Start-ConfiguredSidecars {
+  if ($menuManaged) {
+    if (!(Test-Path -LiteralPath $menuFile)) { return $false }
+    & $menuHelper ensure
+  } else {
+    & node $sidecarManager | Out-Null
+  }
+  return ($LASTEXITCODE -eq 0)
+}
+
 if (-not $telegramAllowedChatId -and $telegramExistingEnv["BLUN_TELEGRAM_ALLOWED_CHAT_ID"]) {
   $telegramAllowedChatId = [string]$telegramExistingEnv["BLUN_TELEGRAM_ALLOWED_CHAT_ID"]
 }
@@ -508,6 +525,10 @@ if ($telegramEnabled) {
   $telegramEnvPairs += "BLUN_TELEGRAM_AGENT_NAME = $(Quote-TomlLiteral $profile.agent_name)"
   $telegramEnvPairs += "BLUN_TELEGRAM_STATE_DIR = $(Quote-TomlLiteral $telegramStateDir)"
   $telegramEnvPairs += "BLUN_TELEGRAM_PLUGIN_MODE = $(Quote-TomlLiteral $TelegramMode)"
+  if ($menuManaged) {
+    Set-EnvVar "CODEXLINK_MENU" "1"
+    $telegramEnvPairs += "CODEXLINK_MENU = '1'"
+  }
   if ($telegramAllowedChatId) {
     $telegramEnvPairs += "BLUN_TELEGRAM_ALLOWED_CHAT_ID = $(Quote-TomlLiteral $telegramAllowedChatId)"
   }
@@ -604,6 +625,10 @@ if ($useRemoteAppServer) {
     $telegramStateFile = Join-Path $telegramStateDir "state.json"
     $telegramState = Try-GetJsonFile -Path $telegramStateFile
     $previousRuntimeSnapshot = Try-GetJsonFile -Path (Join-Path $agentRuntimeDir "current-remote-runtime.json")
+    if ($useNativeMenu -and $previousRuntimeSnapshot.frontend_host_pid -and
+        (Get-Process -Id ([int]$previousRuntimeSnapshot.frontend_host_pid) -ErrorAction SilentlyContinue)) {
+      throw 'This profile already has an open window. Use /telegram there or close it first.'
+    }
     $previousAppServerSnapshot = Try-GetJsonFile -Path (Join-Path $agentRuntimeDir "app-server.json")
     $previousBoundThreadId = ""
     $threadCandidates = @(
@@ -659,7 +684,7 @@ if ($useRemoteAppServer) {
     $appServerStdoutPath = Join-Path $agentRuntimeDir "app-server.stdout.log"
     $appServerStderrPath = Join-Path $agentRuntimeDir "app-server.stderr.log"
     $previousRuntime = Try-GetJsonFile -Path $currentRuntimeFile
-    if ($null -ne $previousRuntime) {
+    if (!$useNativeMenu -and $null -ne $previousRuntime) {
       $oldPids = @()
       if ($previousRuntime.frontend_host_pid) { $oldPids += [int]$previousRuntime.frontend_host_pid }
       if ($previousRuntime.app_server_pid) { $oldPids += [int]$previousRuntime.app_server_pid }
@@ -732,6 +757,10 @@ if ($useRemoteAppServer) {
     Write-DebugStage -Path $debugLogPath -Message "TCP_READY"
     $bootstrapScript = Join-Path $telegramPluginRoot "app-server-cli.js"
     $sidecarManager = Join-Path $telegramPluginRoot "sidecar-manager.js"
+    if ($useNativeMenu -and $ResumeSession) {
+      $codexArgs += "resume"
+      if ($ResumeSession -ne "picker") { $codexArgs += $ResumeSession }
+    }
     $codexArgs += "--remote"
     $codexArgs += $telegramAppServerWsUrl
   }
@@ -783,7 +812,7 @@ if ($PrintOnly) {
 }
 
 if ($useRemoteAppServer) {
-  $codexScript = (Get-Command codex).Source
+  $codexScript = if ($useNativeMenu) { $nativeFrontend } else { (Get-Command codex).Source }
   $currentRuntimeFile = Join-Path $agentRuntimeDir "current-remote-runtime.json"
   $windowTitle = "BLUN Codex Telegram [" + $profile.agent_name + "] " + $telegramAppServerWsUrl
   $titleEmbedScript = Join-Path $runtimeRoot "telegram-title-embed.ps1"
@@ -796,13 +825,11 @@ if ($useRemoteAppServer) {
     $resumeCommand += " -LogFile " + (Quote-PowerShellLiteral $titleEmbedLog)
     $resumeCommand += "; "
   }
-  $resumeCommand += "$host.UI.RawUI.WindowTitle = " + (Quote-PowerShellLiteral $windowTitle) + "; & " + (Quote-PowerShellLiteral $codexScript) + " " + (($codexArgs | ForEach-Object { Quote-PowerShellLiteral $_ }) -join " ")
+  $resumeCommand += '$host.UI.RawUI.WindowTitle = ' + (Quote-PowerShellLiteral $windowTitle) + "; & " + (Quote-PowerShellLiteral $codexScript) + " " + (($codexArgs | ForEach-Object { Quote-PowerShellLiteral $_ }) -join " ")
   Write-DebugStage -Path $debugLogPath -Message ("FRONTEND_SPAWN command=" + $resumeCommand)
-  $frontendProcess = Start-Process -FilePath "powershell" -WorkingDirectory $resolvedWorkspace -ArgumentList @(
-    "-NoExit",
-    "-Command",
-    $resumeCommand
-  ) -PassThru
+  $frontendArgs = if ($useNativeMenu) { @('-NoProfile') } else { @('-NoExit') }
+  $frontendArgs += @('-Command', $resumeCommand)
+  $frontendProcess = Start-Process -FilePath "powershell" -WorkingDirectory $resolvedWorkspace -ArgumentList $frontendArgs -PassThru
   $currentRuntime = [ordered]@{
     ws_url = $telegramAppServerWsUrl
     app_server_pid = $backendProcess.Id
@@ -818,8 +845,7 @@ if ($useRemoteAppServer) {
   $sidecarsStartedEarly = $false
   if ($sidecarManager) {
     try {
-      & node $sidecarManager | Out-Null
-      if ($LASTEXITCODE -ne 0) {
+      if (!(Start-ConfiguredSidecars)) {
         Write-DebugStage -Path $debugLogPath -Message "SIDECAR_MANAGER_EARLY_FAILED"
       } else {
         $sidecarsStartedEarly = $true
@@ -949,8 +975,7 @@ if ($useRemoteAppServer) {
           Write-DebugStage -Path $debugLogPath -Message ("VERIFY_THREAD_WARN " + $_.Exception.Message)
         }
 
-        & node $sidecarManager | Out-Null
-        if ($LASTEXITCODE -ne 0) {
+        if (!(Start-ConfiguredSidecars)) {
           Write-DebugStage -Path $debugLogPath -Message "SIDECAR_MANAGER_FAILED"
           throw "Failed to ensure Telegram sidecars."
         }

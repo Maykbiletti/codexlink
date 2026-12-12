@@ -88,9 +88,9 @@ External publishers can also write the minimal snake_case event format. CodexLin
 
 ```json
 {
-  "source_agent": "dieter",
-  "target_agent": "alfred",
-  "chat_id": "-1003927574737",
+  "source_agent": "example-source",
+  "target_agent": "example-target",
+  "chat_id": "-1001234567890",
   "message_id": "telegram-id",
   "scope": "engineering",
   "priority": "normal",

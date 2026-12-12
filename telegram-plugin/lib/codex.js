@@ -505,6 +505,7 @@ export async function injectIntoThread(config, message, threadId) {
   if (config.appServerWsUrl) {
     const result = await startQueuedTextTurnOverWs({
       wsUrl: config.appServerWsUrl,
+      requireIdle: config.menuManaged,
       threadId,
       text: turnInput.prompt,
       input: turnInput.input,
@@ -519,6 +520,7 @@ export async function injectIntoThread(config, message, threadId) {
       return {
         ok: true,
         busy: result.busy,
+        clientUserMessageId: result.clientUserMessageId,
         turnId: result.turnId || "",
         code: 0,
         signal: null,
@@ -542,6 +544,7 @@ export async function injectIntoThread(config, message, threadId) {
     };
   }
 
+  if (config.menuManaged) throw new Error("Telegram requires the connected local CodexLink window.");
   const safeKey = `${message.chatId}_${message.messageId}`.replace(/[^0-9A-Za-z_-]/g, "_");
   const promptFile = `${config.paths.promptsDir}\\${safeKey}.md`;
   const responseFile = `${config.paths.responsesDir}\\${safeKey}.txt`;

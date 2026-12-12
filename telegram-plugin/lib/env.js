@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
 import { join, normalize, resolve } from "node:path";
 import { ensureStateLayout, getPaths } from "./paths.js";
 
@@ -77,16 +78,46 @@ function samePath(left, right) {
   return normalizedLeft === normalizedRight;
 }
 
+function menuProfile(root) {
+  const file = join(root, "telegram-menu.json");
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (!stat && !process.env.CODEXLINK_TELEGRAM_REVISION && process.env.CODEXLINK_MENU !== "1") return null;
+  const closed = { chats: [], token: "" };
+  if (!stat?.isFile()) return closed;
+  let settings;
+  try { settings = JSON.parse(readFileSync(file, "utf8")); } catch { return closed; }
+  if (settings?.version !== 1 || !settings.profile || settings.profile !== process.env.BLUN_TELEGRAM_AGENT_NAME ||
+      typeof settings.protectedToken !== "string" || !settings.protectedToken ||
+      !Array.isArray(settings.chats) || !settings.chats.every(id =>
+        typeof id === "string" && /^-?[1-9]\d{0,15}$/.test(id) && Number.isSafeInteger(Number(id)))) return closed;
+  const revision = createHash("sha256").update(settings.protectedToken).digest("hex");
+  if (revision !== process.env.CODEXLINK_TELEGRAM_REVISION?.toLowerCase()) return closed;
+  return { chats: settings.chats, token: process.env.BLUN_TELEGRAM_BOT_TOKEN || "" };
+}
+
 export function loadConfig() {
   ensureStateLayout();
   const paths = getPaths();
   const fileEnv = readDotEnvFile(paths.envFile);
-  const legacyEnv = readDotEnvFile(`${paths.legacyRoot}\\.env`);
+  const menu = menuProfile(paths.root);
+  const legacyEnv = menu ? {} : readDotEnvFile(`${paths.legacyRoot}\\.env`);
   const fallbackEnv = { ...legacyEnv };
   delete fallbackEnv.BLUN_TELEGRAM_AGENT_NAME;
   delete fallbackEnv.BLUN_TELEGRAM_STATE_DIR;
   delete fallbackEnv.BLUN_TELEGRAM_THREAD_ID;
   const env = { ...fallbackEnv, ...process.env, ...fileEnv };
+  if (menu) Object.assign(env, {
+    BLUN_TELEGRAM_AGENT_NAME: process.env.BLUN_TELEGRAM_AGENT_NAME,
+    BLUN_TELEGRAM_MENTION_NAMES: process.env.BLUN_TELEGRAM_MENTION_NAMES,
+    BLUN_TELEGRAM_SIDECAR_FORCE_RESTART: process.env.BLUN_TELEGRAM_SIDECAR_FORCE_RESTART,
+    BLUN_TELEGRAM_PLUGIN_MODE: "plugin",
+    BLUN_TELEGRAM_GROUP_DELIVERY: "mentions",
+    BLUN_TELEGRAM_TEAM_RELAY_MODE: "off",
+    BLUN_TELEGRAM_TEAM_RELAY_URL: "",
+    BLUN_TELEGRAM_TEAM_RELAY_SECRET: "",
+    BLUN_MNEMO_SYNC_ENABLED: "0",
+    BLUN_MNEMO_TELEGRAM_CAPTURE_ENABLED: "0"
+  });
   const defaultRelayFile = defaultTeamRelayFile(paths);
   const legacyDefaultRelayFile = join(paths.codexHome, "channels", "blun-team-relay.jsonl");
   const teamRelayUrl = env.BLUN_TELEGRAM_TEAM_RELAY_URL?.trim() || "";
@@ -95,7 +126,7 @@ export function loadConfig() {
     ? configuredTeamRelayFile
     : (teamRelayUrl ? "" : defaultRelayFile);
   const teamRelayMode = env.BLUN_TELEGRAM_TEAM_RELAY_MODE?.trim().toLowerCase() || "both";
-  const allowedChatIds = parseAllowedChatIds(env.BLUN_TELEGRAM_ALLOWED_CHAT_ID || env.TELEGRAM_ALLOWED_CHAT_ID || "");
+  const allowedChatIds = menu ? menu.chats : parseAllowedChatIds(env.BLUN_TELEGRAM_ALLOWED_CHAT_ID || env.TELEGRAM_ALLOWED_CHAT_ID || "");
   const mentionNames = parseMentionNames(
     env.BLUN_TELEGRAM_MENTION_NAMES
     || env.BLUN_CODEX_AGENT
@@ -122,12 +153,13 @@ export function loadConfig() {
     displayName: env.BLUN_CODEX_DISPLAY_NAME?.trim() || env.BLUN_TELEGRAM_AGENT_NAME?.trim() || env.TELEGRAM_AGENT_NAME?.trim() || "CodexLink",
     lane: env.BLUN_CODEX_LANE?.trim() || "",
     agentPrompt: env.BLUN_CODEX_AGENT_PROMPT?.trim() || "",
-    botToken: env.BLUN_TELEGRAM_BOT_TOKEN?.trim() || env.TELEGRAM_BOT_TOKEN?.trim() || "",
+    menuManaged: Boolean(menu),
+    botToken: menu ? (menu.chats.length ? menu.token : "") : env.BLUN_TELEGRAM_BOT_TOKEN?.trim() || env.TELEGRAM_BOT_TOKEN?.trim() || "",
     allowedUpdates: env.BLUN_TELEGRAM_ALLOWED_UPDATES?.trim() || "",
     allowedChatId: allowedChatIds[0] || "",
     allowedChatIds,
     mentionNames,
-    otherAgentNames,
+    otherAgentNames: menu ? [] : otherAgentNames,
     trustedBotSenders,
     codexBin: env.BLUN_TELEGRAM_CODEX_BIN?.trim() || "codex",
     appServerWsUrl: env.BLUN_TELEGRAM_APP_SERVER_WS_URL?.trim() || "",

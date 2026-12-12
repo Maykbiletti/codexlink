@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 function normalizeWsUrl(rawUrl) {
   const value = String(rawUrl || "").trim();
   if (!value) {
@@ -310,6 +312,37 @@ export async function getActiveTurnIdOverWs(options) {
   }
 }
 
+// turn/start may steer into a concurrent editor turn. A turn ID alone
+// cannot distinguish that race from a Telegram-only request.
+export async function telegramTurnOrigin(wsUrl, entry) {
+  if (!entry.clientUserMessageId || !entry.threadId || !entry.turnId) return "ambiguous";
+  if (!wsUrl) return "wait";
+  const client = new AppServerClient(wsUrl, { timeoutMs: 5000 });
+  try {
+    let cursor;
+    for (let page = 0; page < 8; page++) {
+      const { result } = await client.request("thread/turns/list", {
+        threadId: entry.threadId, limit: 3, sortDirection: "desc", itemsView: "full", cursor
+      });
+      const turn = result.data.find(row => row.id === entry.turnId);
+      if (turn) {
+        if (turn.itemsView !== "full" || !Array.isArray(turn.items)) return "wait";
+        const inputs = turn.items.filter(item => item.type === "userMessage");
+        if (!inputs.length) return "wait";
+        return inputs.length === 1 && inputs[0].clientId === entry.clientUserMessageId
+          ? "verified" : "ambiguous";
+      }
+      cursor = result.nextCursor;
+      if (!cursor) break;
+    }
+    return "wait";
+  } catch {
+    return "wait";
+  } finally {
+    await client.close();
+  }
+}
+
 export async function startQueuedTextTurnOverWs(options) {
   const client = new AppServerClient(options.wsUrl, { timeoutMs: options.timeoutMs || 20000 });
   try {
@@ -324,14 +357,21 @@ export async function startQueuedTextTurnOverWs(options) {
         limit: 8,
         itemsView: "notLoaded"
       }, { timeoutMs: Math.min(options.timeoutMs || 20000, 5000) });
+      if (options.requireIdle && !Array.isArray(turnsResponse?.result?.data)) {
+        return { ok: false, busy: true };
+      }
       activeTurnId = extractActiveTurnId(turnsResponse);
-    } catch {
+    } catch (error) {
+      if (options.requireIdle) return { ok: false, busy: true, error };
       activeTurnId = "";
     }
+    if (options.requireIdle && activeTurnId) return { ok: false, busy: true };
 
+    const clientUserMessageId = "codexlink-telegram:" + randomUUID();
     const response = await client.request("turn/start", {
       threadId: options.threadId,
       input,
+      clientUserMessageId,
       model: options.model || null,
       effort: options.effort || null,
       personality: options.personality || null,
@@ -346,6 +386,7 @@ export async function startQueuedTextTurnOverWs(options) {
       busy: false,
       queuedBehindActiveTurn: Boolean(activeTurnId),
       steered: false,
+      clientUserMessageId,
       turnId: extractTurnId(response),
       activeTurnId,
       response

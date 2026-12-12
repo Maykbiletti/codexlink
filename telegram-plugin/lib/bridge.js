@@ -1,7 +1,8 @@
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
-import { getActiveTurnIdOverWs, listLoadedThreadsOverWs, readThreadOverWs } from "./app-server-client.js";
+import { getActiveTurnIdOverWs, listLoadedThreadsOverWs, readThreadOverWs, telegramTurnOrigin } from "./app-server-client.js";
 import { loadConfig } from "./env.js";
+import { replySignals } from "./reply-signals.js";
 import { injectIntoThread, isAddressOnlyPing } from "./codex.js";
 import { downloadFileBuffer, getFileInfo, getUpdates, sendChatAction, sendMessage } from "./telegram.js";
 import { appendJsonl, appendLog, defaultState, loadJson, nowIso, readTail, saveJson } from "./storage.js";
@@ -1147,6 +1148,7 @@ function isoAgeMs(isoString) {
 
 function isNonTerminalPendingReply(entry) {
   return Boolean(entry)
+    && !entry.deliveryError
     && !entry.sentAt
     && !["sent", "suppressed_ack", "error", "ignored_bot", "superseded", "expired", "stale_thread", "aborted", "no_reply_completed", "suppressed_private_reply"].includes(String(entry.status || ""));
 }
@@ -1157,7 +1159,7 @@ function hasResponseMessageIds(entry) {
 }
 
 function isReplyAwaitingOutcome(entry) {
-  if (!entry || typeof entry !== "object") {
+  if (!entry || typeof entry !== "object" || entry.deliveryError) {
     return false;
   }
   const status = String(entry.status || "").trim().toLowerCase();
@@ -1224,7 +1226,7 @@ function supersedeOlderPendingRepliesInPlace(pendingReplies) {
       String(entry.telegramThreadId || "").trim()
     ].join("|");
     const newest = newestByConversation.get(key)?.entry || null;
-    if (!newest || newest === entry) {
+    if (!newest || newest === entry || entry.turnId) {
       continue;
     }
     entry.status = "superseded";
@@ -1282,6 +1284,7 @@ function closeExpiredPendingRepliesInPlace(config, pendingReplies) {
 
   let expired = 0;
   for (const entry of replies) {
+    if (entry.deliveryError) continue;
     if (hasResponseMessageIds(entry)) {
       entry.status = String(entry.status || "").trim().toLowerCase() === "suppressed_ack" ? "suppressed_ack" : "sent";
       entry.sentAt = entry.sentAt || getPendingReplyActivityAt(entry) || nowIso();
@@ -1519,6 +1522,7 @@ function mergeQueueLists(baseQueue, incomingQueue) {
 }
 
 function mergePendingReplyEntry(current, incoming) {
+  if (current?.deliveryError) return current;
   if (!current && !incoming) {
     return null;
   }
@@ -1631,7 +1635,7 @@ function reconcilePendingRepliesInPlace(pendingReplies) {
     }
 
     for (const entry of entries) {
-      if (entry === latestSent || entry.sentAt) {
+      if (entry === latestSent || entry.sentAt || entry.turnId) {
         continue;
       }
       if (String(entry.createdAt || "") > String(latestSent.createdAt || "")) {
@@ -2173,8 +2177,12 @@ function normalizeTelegramThreadId(value) {
   return String(value || "").trim();
 }
 
-function isAllowedChat(config, inbound) {
+export function isAllowedChat(config, inbound) {
   const allowed = Array.isArray(config.allowedChatIds) ? config.allowedChatIds : [];
+  if (config.menuManaged) {
+    const id = String(inbound?.chatId || "");
+    return allowed.includes(id) && (id.startsWith("-") || String(inbound?.userId) === id);
+  }
   if (allowed.length === 0) {
     return true;
   }
@@ -3049,6 +3057,8 @@ export function bridgeStatus() {
     parkedQueueDepth: parked.length,
     submittedDepth: submitted.length,
     pendingReplyDepth: pendingReplies.length,
+    unconfirmedReplyCount: state.pendingReplies.filter(item => item.deliveryError === "unknown").length,
+    failedReplyCount: state.pendingReplies.filter(item => item.deliveryError && item.deliveryError !== "unknown").length,
     expiredPendingReplyDepth: expiredReplies.length,
     progressRelayMode: getProgressRelayMode(config),
     lastInbound: state.lastInbound,
@@ -3116,12 +3126,40 @@ async function sendOutboundChunks(config, state, options) {
 
   for (let index = 0; index < chunks.length; index += 1) {
     const chunk = chunks[index];
-    const result = await sendMessage(config, {
-      chatId,
-      text: chunk,
-      replyToMessageId: index === 0 ? replyToMessageId : "",
-      telegramThreadId
-    });
+    const current = () => {
+      if (!config.menuManaged) return true;
+      const live = loadConfig();
+      return live.menuManaged && live.botToken === config.botToken && live.allowedChatIds.includes(chatId);
+    };
+    let result;
+    try {
+      if (!current()) throw Object.assign(new Error("Telegram chat is not allowed."), { delivery: "revoked" });
+      result = await sendMessage(config, {
+        chatId,
+        text: chunk,
+        replyToMessageId: index === 0 ? replyToMessageId : "",
+        telegramThreadId,
+        current
+      });
+    } catch (error) {
+      if (!error.delivery || !["auto", "auto_progress"].includes(source)) throw error;
+      const pending = options.pending;
+      if (!pending) throw error;
+      appendLog(config.paths.activityFile, `OUT_DELIVERY_${error.delivery.toUpperCase()} turn=${sourceTurnId} part=${index + 1}`);
+      if (source === "auto_progress") {
+        pending.progressDeliveryError = error.delivery;
+      } else if (index || !["not_sent", "rate_limited"].includes(error.delivery)) {
+        pending.deliveryError = error.delivery;
+        pending.status = "error";
+        pending.partialMessageIds = messageIds;
+      } else {
+        const delay = Number.isSafeInteger(error.retryAfter) && error.retryAfter > 0 && error.retryAfter <= 86400
+          ? error.retryAfter : 5;
+        pending.retryAfterAt = new Date(Date.now() + delay * 1000).toISOString();
+      }
+      saveStateForConfig(config, state);
+      return { ok: false, messageIds };
+    }
     const outbound = {
       chatId,
       messageId: String(result.message_id),
@@ -3231,7 +3269,7 @@ export async function pollOnce() {
       continue;
     }
     const inbound = normalizeInbound(message, updateType);
-    if (!isAllowedChat(config, inbound)) {
+    if (!isAllowedChat(config, inbound) || (config.menuManaged && !isAllowedChat(loadConfig(), inbound))) {
       ignored += 1;
       appendLog(config.paths.activityFile, `IGNORED chat=${inbound.chatId} user=${inbound.userId || "-"} message=${inbound.messageId}`);
       continue;
@@ -3277,6 +3315,10 @@ export async function pollOnce() {
       }).catch(() => {});
     }
     await stageTelegramAttachment(config, inbound);
+    if (config.menuManaged && !isAllowedChat(loadConfig(), inbound)) {
+      ignored += 1;
+      continue;
+    }
     state.queue.push(inbound);
     state.lastInbound = inbound;
     appendJsonl(config.paths.inboxFile, inbound);
@@ -3382,7 +3424,9 @@ function getQueuedDispatchPriority(item) {
   if (relevance === "escalation") {
     return 0;
   }
-  if (chatType === "private" || relevance === "direct" || relevance === "lane") {
+  // Give an older direct group request its turn even if private messages keep arriving.
+  if (chatType === "private" || (["direct", "lane"].includes(relevance) && isoAgeMs(item.ts) >= 30000)) return 1;
+  if (relevance === "direct" || relevance === "lane") {
     return 2;
   }
   return 3;
@@ -3702,7 +3746,8 @@ export async function injectNext(threadId, options = {}) {
     };
   }
 
-  const next = selectNextQueuedEntry(state.queue || [], {
+  const queue = state.queue || [];
+  let next = selectNextQueuedEntry(config.menuManaged ? queue.filter(item => isAllowedChat(config, item)) : queue, {
     auto,
     dispatchMode: config.dispatchMode,
     submitAllQueued: shouldSubmitEveryAllowedMessage(config)
@@ -3999,6 +4044,7 @@ export async function injectNext(threadId, options = {}) {
       appendLog(config.paths.activityFile, `REPLY_SKIP_CONTINUE thread=${resolvedThreadId} turn=${next.turnId || "-"} message=${next.messageId} chat=${next.chatId}`);
     } else {
       const pendingReply = buildPendingReplyEntry(next, resolvedThreadId, next.turnId, sessionPath, sessionOffset);
+      if (config.menuManaged) pendingReply.clientUserMessageId = result.clientUserMessageId;
       if (looksLikeBotSender(next) && shouldReplyToTeamBotSender(config, next)) {
         pendingReply.trustedTeamBotReply = true;
       }
@@ -4065,11 +4111,17 @@ export async function relayRepliesOnce() {
   }
 
   let delivered = 0;
-  const usedTurnIds = new Set();
   const usedProgressKeys = new Set();
   const sessionSignals = new Map();
 
   for (const entry of pendingReplies) {
+    if (!isQueueRetryReady(entry)) continue;
+    if (!entry.turnId) {
+      entry.status = "error";
+      entry.deliveryError = "missing_turn";
+      appendLog(config.paths.activityFile, "REPLY_MISSING_TURN");
+      continue;
+    }
     if (isPrivateChatType(entry.chatType) && isPrivateReplySuppressed(config)) {
       entry.sentAt = nowIso();
       entry.status = "suppressed_private_reply";
@@ -4091,7 +4143,7 @@ export async function relayRepliesOnce() {
         .reduce((lowest, candidate) => Math.min(lowest, Number(candidate.sessionOffset || 0)), Number(entry.sessionOffset || 0));
       const savedOffset = Number((state.replyOffsets || {})[entry.sessionPath] ?? fallbackOffset);
       const currentOffset = Math.min(savedOffset, fallbackOffset);
-      const currentCarry = String((state.replyBuffers || {})[entry.sessionPath] || "");
+      const currentCarry = currentOffset === savedOffset ? String((state.replyBuffers || {})[entry.sessionPath] || "") : "";
       const delta = readJsonlDelta(entry.sessionPath, currentOffset, currentCarry);
       state.replyOffsets = {
         ...(state.replyOffsets || {}),
@@ -4101,61 +4153,14 @@ export async function relayRepliesOnce() {
         ...(state.replyBuffers || {}),
         [entry.sessionPath]: delta.carry
       };
-      const completions = delta.items
-        .filter((item) => item?.type === "event_msg" && item?.payload?.type === "task_complete")
-        .map((item) => ({
-          turnId: String(item?.payload?.turn_id || "").trim(),
-          message: String(item?.payload?.last_agent_message || "").trim(),
-          timestamp: String(item?.timestamp || "").trim()
-        }))
-        .filter((item) => item.message);
-      const turnCompletions = delta.items
-        .filter((item) => item?.type === "event_msg" && item?.payload?.type === "task_complete")
-        .map((item) => ({
-          turnId: String(item?.payload?.turn_id || "").trim(),
-          message: String(item?.payload?.last_agent_message || "").trim(),
-          timestamp: String(item?.timestamp || "").trim()
-        }))
-        .filter((item) => item.turnId || item.timestamp);
-      const finalAnswers = delta.items
-        .filter((item) => item?.type === "event_msg" && item?.payload?.type === "agent_message" && String(item?.payload?.phase || "").trim().toLowerCase() === "final_answer")
-        .map((item) => ({
-          message: String(item?.payload?.message || "").trim(),
-          timestamp: String(item?.timestamp || "").trim()
-        }))
-        .filter((item) => item.message);
-      const commentaries = delta.items
-        .filter((item) => item?.type === "event_msg" && item?.payload?.type === "agent_message" && String(item?.payload?.phase || "").trim().toLowerCase() === "commentary")
-        .map((item) => ({
-          message: String(item?.payload?.message || "").trim(),
-          timestamp: String(item?.timestamp || "").trim()
-        }))
-        .filter((item) => item.message);
-      const aborts = delta.items
-        .filter((item) => item?.type === "event_msg" && item?.payload?.type === "turn_aborted")
-        .map((item) => ({
-          turnId: String(item?.payload?.turn_id || "").trim(),
-          reason: String(item?.payload?.reason || "").trim(),
-          timestamp: String(item?.timestamp || "").trim()
-        }))
-        .filter((item) => item.timestamp);
-      sessionSignals.set(entry.sessionPath, { completions, turnCompletions, finalAnswers, commentaries, aborts });
+      sessionSignals.set(entry.sessionPath, replySignals(delta.items));
     }
 
-    const signals = sessionSignals.get(entry.sessionPath) || { completions: [], turnCompletions: [], finalAnswers: [], commentaries: [], aborts: [] };
-    const completions = signals.completions || [];
-    const turnCompletions = signals.turnCompletions || [];
-    const finalAnswers = signals.finalAnswers || [];
-    const commentaries = signals.commentaries || [];
-    const aborts = signals.aborts || [];
-    const progressRelayMode = getProgressRelayMode(config);
-
-    const abortedTurn = aborts.find((item) => {
-      if (item.timestamp < entry.createdAt) {
-        return false;
-      }
-      return !entry.turnId || !item.turnId || item.turnId === entry.turnId;
-    });
+    const signals = sessionSignals.get(entry.sessionPath).get(entry.turnId);
+    if (!signals) continue;
+    const commentaries = signals.commentaries;
+    const progressRelayMode = entry.progressDeliveryError ? "off" : getProgressRelayMode(config);
+    const abortedTurn = signals.abort;
     if (abortedTurn) {
       entry.sentAt = nowIso();
       entry.status = "aborted";
@@ -4165,13 +4170,30 @@ export async function relayRepliesOnce() {
       continue;
     }
 
-    if (progressRelayMode === "commentary" && !entry.progressSentAt) {
+    const maySendProgress = progressRelayMode === "commentary" && commentaries.length > 0 &&
+      (!entry.progressSentAt || commentaries.some(item => shouldSendProgressUpgrade(entry, item)));
+    const maySendFallback = progressRelayMode !== "off" && !entry.progressSentAt &&
+      shouldSendFallbackProgress(config, entry, entry.sessionPath);
+    if ((config.menuManaged || entry.clientUserMessageId) &&
+        (signals.final || signals.complete?.message || maySendProgress || maySendFallback)) {
+      const origin = await telegramTurnOrigin(config.appServerWsUrl, entry);
+      if (origin === "wait") continue;
+      if (origin !== "verified") {
+        entry.status = "error";
+        entry.deliveryError = "ambiguous_origin";
+        appendLog(config.paths.activityFile, "REPLY_AMBIGUOUS_ORIGIN");
+        continue;
+      }
+    }
+
+    if (maySendProgress && !entry.progressSentAt) {
       const progress = commentaries.find((item) => {
         const key = `${item.timestamp}|${item.message}`;
         return item.timestamp >= entry.createdAt && !usedProgressKeys.has(key);
       });
       if (progress) {
         const outboundProgress = await sendOutboundChunks(config, state, {
+          pending: entry,
           chatId: entry.chatId,
           text: progress.message,
           replyToMessageId: entry.replyToMessageId,
@@ -4179,6 +4201,7 @@ export async function relayRepliesOnce() {
           source: "auto_progress",
           sourceTurnId: entry.turnId || null
         });
+        if (!outboundProgress.ok) continue;
         entry.progressSentAt = nowIso();
         entry.lastSignalAt = entry.progressSentAt;
         entry.progressMode = "commentary";
@@ -4190,9 +4213,10 @@ export async function relayRepliesOnce() {
       }
     }
 
-    if (progressRelayMode !== "off" && !entry.progressSentAt && shouldSendFallbackProgress(config, entry, entry.sessionPath)) {
+    if (maySendFallback && !entry.progressSentAt) {
       const fallbackText = buildProgressFallbackText(entry);
       const outboundProgress = await sendOutboundChunks(config, state, {
+        pending: entry,
         chatId: entry.chatId,
         text: fallbackText,
         replyToMessageId: entry.replyToMessageId,
@@ -4200,6 +4224,7 @@ export async function relayRepliesOnce() {
         source: "auto_progress",
         sourceTurnId: entry.turnId || null
       });
+      if (!outboundProgress.ok) continue;
       entry.progressSentAt = nowIso();
       entry.lastSignalAt = entry.progressSentAt;
       entry.progressMode = "fallback";
@@ -4218,6 +4243,7 @@ export async function relayRepliesOnce() {
       });
       if (upgrade) {
         const outboundUpgrade = await sendOutboundChunks(config, state, {
+          pending: entry,
           chatId: entry.chatId,
           text: upgrade.message,
           replyToMessageId: entry.replyToMessageId,
@@ -4225,6 +4251,7 @@ export async function relayRepliesOnce() {
           source: "auto_progress",
           sourceTurnId: entry.turnId || null
         });
+        if (!outboundUpgrade.ok) continue;
         entry.progressUpgradeSentAt = nowIso();
         entry.lastSignalAt = entry.progressUpgradeSentAt;
         entry.progressUpgradePreview = upgrade.message.slice(0, 400);
@@ -4235,29 +4262,9 @@ export async function relayRepliesOnce() {
       }
     }
 
-    let match = null;
-    const finalAnswer = finalAnswers.find((item) => item.timestamp >= entry.createdAt && !usedProgressKeys.has(`final|${item.timestamp}|${item.message}`));
-    if (finalAnswer) {
-      match = {
-        turnId: entry.turnId || "",
-        message: finalAnswer.message,
-        timestamp: finalAnswer.timestamp,
-        source: "final_answer"
-      };
-      usedProgressKeys.add(`final|${finalAnswer.timestamp}|${finalAnswer.message}`);
-    }
-    if (entry.turnId) {
-      match = match || completions.find((item) => item.turnId === entry.turnId);
-    } else {
-      match = match || completions.find((item) => item.timestamp >= entry.createdAt && !usedTurnIds.has(item.turnId));
-    }
+    const match = signals.complete?.message ? signals.complete : signals.final;
     if (!match) {
-      const completedTurn = turnCompletions.find((item) => {
-        if (item.timestamp && item.timestamp < entry.createdAt) {
-          return false;
-        }
-        return !entry.turnId || !item.turnId || item.turnId === entry.turnId;
-      });
+      const completedTurn = signals.complete;
       if (completedTurn) {
         entry.sentAt = nowIso();
         entry.status = "no_reply_completed";
@@ -4271,9 +4278,6 @@ export async function relayRepliesOnce() {
           turnId: entry.turnId,
           responsePreview: entry.responsePreview
         });
-        if (entry.turnId) {
-          usedTurnIds.add(entry.turnId);
-        }
         appendLog(config.paths.activityFile, `REPLY_NONE_COMPLETED thread=${entry.threadId} turn=${entry.turnId || "-"} chat=${entry.chatId} source_message=${entry.messageId}`);
         enqueueCatchupTurnIfNeeded(config, state, entry);
       }
@@ -4285,11 +4289,11 @@ export async function relayRepliesOnce() {
       entry.status = "suppressed_ack";
       entry.turnId = entry.turnId || match.turnId;
       entry.responsePreview = match.message.slice(0, 400);
-      usedTurnIds.add(match.turnId);
       appendLog(config.paths.activityFile, `REPLY_SUPPRESSED_CONTINUE_ACK thread=${entry.threadId} turn=${entry.turnId || "-"} chat=${entry.chatId} source_message=${entry.messageId}`);
       continue;
     }
     const outboundResult = await sendOutboundChunks(config, state, {
+      pending: entry,
       chatId: entry.chatId,
       text: match.message,
       replyToMessageId: entry.replyToMessageId,
@@ -4297,6 +4301,7 @@ export async function relayRepliesOnce() {
       source: "auto",
       sourceTurnId: match.turnId
     });
+    if (!outboundResult.ok) continue;
     entry.sentAt = nowIso();
     entry.status = "sent";
     entry.turnId = entry.turnId || match.turnId;
@@ -4310,7 +4315,6 @@ export async function relayRepliesOnce() {
       turnId: entry.turnId,
       responsePreview: entry.responsePreview
     });
-    usedTurnIds.add(match.turnId);
     appendLog(config.paths.activityFile, `REPLY_SENT thread=${entry.threadId} turn=${entry.turnId || "-"} chat=${entry.chatId} source_message=${entry.messageId} outbound=${outboundResult.messageIds.join(",")}`);
     enqueueCatchupTurnIfNeeded(config, state, entry);
     delivered += 1;

@@ -24,6 +24,77 @@ Telegram delivery is serial by default:
 - escalation-style messages can still jump the line
 - stale pending replies time out automatically, so the queue cannot block forever
 
+## Native Telegram menu (Windows source build)
+
+The optional Windows frontend adds a local `/telegram` command to the Codex
+command picker. It is not a prompt, a global keyboard shortcut or a plugin
+for an already running stock Codex binary. Build it once from a clean checkout
+with Git, Node, an npm Codex installation, MSVC Build Tools, the Windows SDK
+and the prerequisites of the pinned upstream Codex release:
+
+```powershell
+git clone --depth 1 --branch rust-v0.172.0 https://github.com/openai/codex.git ..\codex-0172
+rustup toolchain install 1.99.1 --profile minimal
+npm ci --ignore-scripts
+node --test tests/telegram-menu.test.mjs tests/telegram-delivery.test.mjs
+.\build-telegram-tui.ps1 -Source ..\codex-0172 -CheckOnly
+.\build-telegram-tui.ps1 -Source ..\codex-0172
+node bin/blun-codex.js
+```
+
+For an installed copy of this version, run `codexlink build-telegram ..\codex-0172 --check-only`
+and then `codexlink build-telegram ..\codex-0172` instead of calling the build
+script directly. The package ships the source patches, not a local executable.
+The installed directory must be writable. Rebuild after reinstalling CodexLink.
+
+Use a short Cargo cache path on Windows (a drive root works for the deep
+V8 submodule paths). The script creates an isolated Git
+worktree, runs the menu test and builds the CLI before replacing only
+`bin/codexlink-tui.exe`. The installed Codex binary is not replaced.
+Keep the companion script beside the frontend. Open the new frontend once;
+subsequent menu actions do not require restarting Codex. The source patch is
+for the pinned Codex commit only. Retain the upstream license and notices
+when distributing derived binaries.
+
+- Type `/telegram`, use the arrow keys and Enter, or dismiss with Escape.
+  Never paste a bot token into chat. Enter it only at the masked local prompt.
+- The native picker reads `ui_locale` from `$BLUN_HOME/tui.toml` (default
+  `~/.blun/tui.toml`) once per launch. With no preference or `auto`, it uses
+  `CODEXLINK_LANGUAGE` then the Windows display language. German and English
+  are available, with English as fallback. The setup script has its own prompts.
+- Use a new profile for a new bot. Set the token, allow a positive direct
+  chat ID or a negative group ID, then select **Restart Telegram bridge**.
+  Entering an existing direct ID asks for removal. An empty list denies all.
+- Reconnect checks the bot with Telegram and starts missing components.
+  Restart also replaces verified bridge processes. The launcher checks
+  configured profiles on start and `resume` (including `resume --last`).
+  Use `--telegram off` to skip this integration on launch.
+- Menu settings live in the profile's `telegram-menu.json`: allowed chat IDs
+  and a Windows user-protected token. The bridge receives the token at
+  runtime and contacts Telegram; it is not passed as a slash argument.
+  Removing a chat does not delete existing transcripts. Menu profiles
+  disable team relay and Mnemo sync. Existing legacy token files are not
+  migrated automatically. Keep those profiles separate.
+
+### Telegram replies
+
+The bridge routes an automatic reply by its Codex turn ID, not by the time
+of the next answer in the transcript. With the patched frontend, pressing
+Enter during an identified Telegram turn queues the local draft for a
+separate turn. The turn marker contains a random ID, not a chat ID or text.
+For menu profiles the bridge checks the original input ID against the local
+app server before relaying. If a local input and a Telegram message land in
+the same turn, the answer stays local. A temporary lookup failure delays
+delivery instead of guessing the destination.
+
+The sender checks the destination again before sending. A connection failure
+before the write can be retried. A missing or mismatched acknowledgement
+after a write is marked unconfirmed rather than automatically resent. Check
+the destination chat before manually repeating a message. The Telegram
+doctor reports counts of unconfirmed and failed replies in retained history.
+Removing a chat still blocks delivery; changing profiles does not transfer
+pending messages.
+
 ## Install
 
 From GitHub:
