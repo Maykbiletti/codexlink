@@ -82,6 +82,9 @@ function isOwnedSidecar(pid, scriptName, pidFile, config) {
   }
 
   const commandLine = readProcessCommandLine(pid).toLowerCase();
+  if (config.menuManaged && !commandLine.includes(join(pluginRoot, scriptName).toLowerCase())) {
+    return false;
+  }
   if (commandLine && !commandLine.includes(String(scriptName || "").toLowerCase())) {
     return false;
   }
@@ -104,7 +107,8 @@ function stopOwnedSidecar(pid, scriptName, pidFile, config) {
 }
 
 function ensureSidecar(scriptName, pidFile, stdoutFile, stderrFile, config, options = {}) {
-  const forceRestart = Boolean(options.forceRestart);
+  const changedBot = config.menuManaged && readPidMeta(pidFile)?.revision !== process.env.CODEXLINK_TELEGRAM_REVISION;
+  const forceRestart = Boolean(options.forceRestart || changedBot);
   const existingPid = readPid(pidFile);
   if (isPidAlive(existingPid)) {
     if (!forceRestart) {
@@ -185,6 +189,7 @@ function ensureSidecar(scriptName, pidFile, stdoutFile, stderrFile, config, opti
     scriptName,
     agentName: config.agentName || "default",
     stateDir: config.paths.root,
+    ...(config.menuManaged ? { revision: process.env.CODEXLINK_TELEGRAM_REVISION } : {}),
     startedAt: new Date().toISOString()
   });
   return { started: true, pid: child.pid, reason: "spawned" };

@@ -18,6 +18,15 @@ async function telegramRequest(config, method, body) {
   return json.result;
 }
 
+export async function verifyMenuBot(config) {
+  const bot = await telegramRequest(config, "getMe", {});
+  if (bot?.is_bot !== true || String(bot.id) !== config.botToken.split(":")[0] ||
+      typeof bot.username !== "string" || !/^[a-zA-Z0-9_]+$/.test(bot.username)) {
+    throw new Error("Telegram did not confirm the configured bot.");
+  }
+  return bot.username.toLowerCase();
+}
+
 export async function getUpdates(config, offset) {
   const timeout = Math.max(Number.parseInt(process.env.BLUN_TELEGRAM_GETUPDATES_TIMEOUT || "0", 10) || 0, 0);
   const rawAllowedUpdates = String(

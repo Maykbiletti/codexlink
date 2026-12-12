@@ -10,6 +10,15 @@ $skipTelegramSetup = $false
 $promptParts = @()
 $parsedArgs = @($args)
 
+if ($parsedArgs.Count -and $parsedArgs[0] -eq 'build-telegram') {
+  if ($parsedArgs.Count -notin 2,3 -or ($parsedArgs.Count -eq 3 -and $parsedArgs[2] -ne '--check-only')) {
+    throw 'Usage: codexlink build-telegram <codex-source> [--check-only]'
+  }
+  $source = (Resolve-Path -LiteralPath $parsedArgs[1] -ErrorAction Stop).Path
+  & (Join-Path $runtimeRoot 'build-telegram-tui.ps1') -Source $source -CheckOnly:($parsedArgs.Count -eq 3)
+  exit 0
+}
+
 $directCommands = @("telegram-status", "telegram-doctor", "telegram-setup", "telegram-relay-server", "doctor", "install", "repair")
 for ($scanIndex = 0; $scanIndex -lt $parsedArgs.Count; $scanIndex++) {
   $token = $parsedArgs[$scanIndex]
@@ -125,6 +134,21 @@ for ($i = 0; $i -lt $parsedArgs.Count; $i++) {
   }
 }
 
+$nativeMenu = !$remoteControl -and !$printOnly -and $telegramMode -ne "off" -and
+  (Test-Path -LiteralPath (Join-Path $runtimeRoot "bin\codexlink-tui.exe") -PathType Leaf) -and
+  (Test-Path -LiteralPath (Join-Path $runtimeRoot "bin\codexlink-telegram.ps1") -PathType Leaf)
+if ($nativeMenu) {
+  $telegramMode = "plugin"
+  $skipTelegramSetup = $true
+  if ($promptParts.Count -and $promptParts[0] -eq 'resume') {
+    if ($promptParts.Count -gt 2 -or ($promptParts.Count -eq 2 -and
+        $promptParts[1] -ne '--last' -and $promptParts[1] -notmatch '^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$')) {
+      throw 'Usage: codexlink resume [--last | thread-id]'
+    }
+    $resumeArgs = @($promptParts)
+    $promptParts = @()
+  }
+}
 if ($telegramMode -eq "plugin" -and -not $skipTelegramSetup -and -not $printOnly) {
   $setupArgs = @(
     "-ExecutionPolicy", "Bypass",
@@ -148,6 +172,10 @@ $invokeArgs = @(
 if ($workspace) {
   $invokeArgs += "-Workspace"
   $invokeArgs += $workspace
+}
+if ($nativeMenu -and $resumeArgs) {
+  $invokeArgs += '-ResumeSession'
+  $invokeArgs += $(if ($resumeArgs.Count -eq 1) { 'picker' } else { $resumeArgs[1] })
 }
 
 if ($remoteControl) {

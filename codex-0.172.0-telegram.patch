@@ -1,0 +1,419 @@
+diff --git a/codex-rs/tui/src/app/event_dispatch.rs b/codex-rs/tui/src/app/event_dispatch.rs
+index 1f85a4e..3fc30e6 100644
+--- a/codex-rs/tui/src/app/event_dispatch.rs
++++ b/codex-rs/tui/src/app/event_dispatch.rs
+@@ -2903,6 +2903,9 @@ impl App {
+                 self.handle_feedback_submitted(origin_thread_id, category, include_logs, result)
+                     .await;
+             }
++            AppEvent::TelegramSettings(action) => {
++                self.launch_telegram_settings(tui, action).await;
++            }
+             AppEvent::LaunchExternalEditor => {
+                 if self.chat_widget.external_editor_state() == ExternalEditorState::Active {
+                     self.launch_external_editor(tui).await;
+diff --git a/codex-rs/tui/src/app/input.rs b/codex-rs/tui/src/app/input.rs
+index 2dd5e69..b7682f1 100644
+--- a/codex-rs/tui/src/app/input.rs
++++ b/codex-rs/tui/src/app/input.rs
+@@ -350,6 +350,39 @@ impl App {
+         contexts.with_voice_toggle(&self.keymap)
+     }
+ 
++    pub(super) async fn launch_telegram_settings(
++        &mut self,
++        tui: &mut tui::Tui,
++        action: crate::chatwidget::TelegramAction,
++    ) {
++        let result = tui
++            .with_restored(tui::TerminalHandoff::KeepScreen, || async {
++                // Only the companion from this installation may own the local prompt.
++                let helper = std::env::current_exe()?.with_file_name("codexlink-telegram.ps1");
++                if !helper.is_file() {
++                    return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
++                }
++                let system = std::env::var_os("SystemRoot").ok_or(std::io::ErrorKind::NotFound)?;
++                let shell = std::path::PathBuf::from(system)
++                    .join("System32/WindowsPowerShell/v1.0/powershell.exe");
++                tokio::process::Command::new(shell)
++                    .args(["-NoProfile", "-File"])
++                    .arg(helper)
++                    .arg(action.argument())
++                    .kill_on_drop(true)
++                    .status()
++                    .await
++            })
++            .await;
++        if !result.is_ok_and(|status| status.success()) {
++            self.chat_widget.add_info_message(
++                crate::chatwidget::telegram_labels().error.to_string(),
++                None,
++            );
++        }
++        tui.frame_requester().schedule_frame();
++    }
++
+     pub(super) async fn launch_external_editor(&mut self, tui: &mut tui::Tui) {
+         self.chat_widget
+             .empty_state_animation
+diff --git a/codex-rs/tui/src/app_event.rs b/codex-rs/tui/src/app_event.rs
+index e49a439..0201588 100644
+--- a/codex-rs/tui/src/app_event.rs
++++ b/codex-rs/tui/src/app_event.rs
+@@ -1901,6 +1901,9 @@ pub(crate) enum AppEvent {
+     /// Launch the external editor after a normal draw has completed.
+     LaunchExternalEditor,
+ 
++    /// Local settings only. Never carry input fields or token values through events.
++    TelegramSettings(crate::chatwidget::TelegramAction),
++
+     /// Async update of the current git branch for status line rendering.
+     StatusLineBranchUpdated {
+         cwd: PathBuf,
+diff --git a/codex-rs/tui/src/bottom_pane/chat_composer.rs b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+index 2bb5b7d..c9076f2 100644
+--- a/codex-rs/tui/src/bottom_pane/chat_composer.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+@@ -568,6 +568,7 @@ fn parent_owned_command_is_allowed(command: SlashCommand, args: &str) -> bool {
+                 | SlashCommand::Diff
+                 | SlashCommand::Mention
+                 | SlashCommand::Skills
++                | SlashCommand::Telegram
+                 | SlashCommand::Import
+                 | SlashCommand::Hooks
+                 | SlashCommand::Status
+diff --git a/codex-rs/tui/src/bottom_pane/popup_consts.rs b/codex-rs/tui/src/bottom_pane/popup_consts.rs
+index 12baeb5..17a5c55 100644
+--- a/codex-rs/tui/src/bottom_pane/popup_consts.rs
++++ b/codex-rs/tui/src/bottom_pane/popup_consts.rs
+@@ -26,8 +26,16 @@ pub(crate) fn standard_popup_hint_line() -> Line<'static> {
+ 
+ /// Compact footer for shared pickers, using only the configured list actions.
+ pub(crate) fn picker_hint_line_for_keymap(list_keymap: &ListKeymap) -> Line<'static> {
++    picker_hint_line_with_labels(list_keymap, "select", "back")
++}
++
++pub(crate) fn picker_hint_line_with_labels(
++    list_keymap: &ListKeymap,
++    accept: &str,
++    cancel: &str,
++) -> Line<'static> {
+     let mut spans = Vec::new();
+-    for (action, label) in [(ListAction::Accept, "select"), (ListAction::Cancel, "back")] {
++    for (action, label) in [(ListAction::Accept, accept), (ListAction::Cancel, cancel)] {
+         if let Some(hint) = list_keymap.primary_hint(action) {
+             if !spans.is_empty() {
+                 spans.push(" · ".dim());
+diff --git a/codex-rs/tui/src/chatwidget.rs b/codex-rs/tui/src/chatwidget.rs
+index bbc8ca1..29bdae4 100644
+--- a/codex-rs/tui/src/chatwidget.rs
++++ b/codex-rs/tui/src/chatwidget.rs
+@@ -313,6 +313,9 @@ pub(crate) use interaction::KeyEventAction;
+ mod skills;
+ mod slash_command_args;
+ mod slash_dispatch;
++mod telegram;
++pub(crate) use telegram::TelegramAction;
++pub(crate) use telegram::telegram_labels;
+ mod worktree_picker;
+ use self::skills::collect_tool_mentions;
+ use self::skills::find_app_mentions;
+diff --git a/codex-rs/tui/src/chatwidget/slash_dispatch.rs b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+index b4fd5e2..df9c75e 100644
+--- a/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -529,6 +529,7 @@ impl ChatWidget {
+             SlashCommand::Skills => {
+                 self.open_skills_menu();
+             }
++            SlashCommand::Telegram => self.open_telegram_menu(),
+             SlashCommand::Import => {
+                 self.app_event_tx
+                     .send(AppEvent::OpenExternalAgentConfigMigration);
+@@ -1396,6 +1397,7 @@ impl ChatWidget {
+             | SlashCommand::Logout
+             | SlashCommand::Mention
+             | SlashCommand::Skills
++            | SlashCommand::Telegram
+             | SlashCommand::Import
+             | SlashCommand::Hooks
+             | SlashCommand::Title
+diff --git a/codex-rs/tui/src/chatwidget/telegram.rs b/codex-rs/tui/src/chatwidget/telegram.rs
+new file mode 100644
+index 0000000..247b1bf
+--- /dev/null
++++ b/codex-rs/tui/src/chatwidget/telegram.rs
+@@ -0,0 +1,203 @@
++use super::ChatWidget;
++use crate::app_event::AppEvent;
++use crate::bottom_pane::SelectionItem;
++use crate::bottom_pane::SelectionViewParams;
++use crate::bottom_pane::popup_consts::picker_hint_line_with_labels;
++
++pub(crate) struct TelegramLabels {
++    pub(crate) description: &'static str,
++    pub(crate) error: &'static str,
++    actions: [&'static str; 6],
++    select: &'static str,
++    back: &'static str,
++}
++
++const DE: TelegramLabels = TelegramLabels {
++    description: "Telegram-Bot, Direktchat und Gruppen verwalten",
++    error: "Die Telegram-Einstellungen konnten nicht geöffnet oder gespeichert werden.",
++    actions: [
++        "Bot-Token einrichten oder ersetzen",
++        "Direktchats verwalten",
++        "Gruppe hinzufügen",
++        "Gruppe entfernen",
++        "Neu verbinden",
++        "Telegram-Brücke neu starten",
++    ],
++    select: "auswählen",
++    back: "zurück",
++};
++
++const EN: TelegramLabels = TelegramLabels {
++    description: "manage the Telegram bot, direct chat and groups",
++    error: "Could not open or save Telegram settings.",
++    actions: [
++        "Set or replace bot token",
++        "Manage direct chats",
++        "Add group",
++        "Remove group",
++        "Reconnect",
++        "Restart Telegram bridge",
++    ],
++    select: "select",
++    back: "back",
++};
++
++pub(crate) fn telegram_labels() -> &'static TelegramLabels {
++    // Slash completion asks for descriptions on each keystroke. Read preferences once.
++    static LABELS: std::sync::OnceLock<&'static TelegramLabels> = std::sync::OnceLock::new();
++    LABELS.get_or_init(resolve_labels)
++}
++
++fn tui_labels(home: &std::path::Path) -> Option<&'static TelegramLabels> {
++    let path = home.join("tui.toml");
++    let meta = std::fs::symlink_metadata(&path).ok()?;
++    if !meta.is_file() || meta.len() > 256 * 1024 {
++        return None;
++    }
++    let text = std::fs::read_to_string(path).ok()?;
++    let config: toml::Table = toml::from_str(text.trim_start_matches('\u{feff}')).ok()?;
++    let locale = config.get("ui_locale")?.as_str()?.trim();
++    if locale.is_empty() || locale.eq_ignore_ascii_case("auto") {
++        return None;
++    }
++    Some(labels_for(locale))
++}
++
++fn resolve_labels() -> &'static TelegramLabels {
++    let home = std::env::var_os("BLUN_HOME")
++        .filter(|value| !value.is_empty())
++        .map(std::path::PathBuf::from)
++        .or_else(|| dirs::home_dir().map(|dir| dir.join(".blun")));
++    if let Some(labels) = home
++        .filter(|dir| dir.is_absolute())
++        .as_deref()
++        .and_then(tui_labels)
++    {
++        return labels;
++    }
++    if let Ok(language) = std::env::var("CODEXLINK_LANGUAGE")
++        && !language.trim().is_empty()
++    {
++        return labels_for(language.trim());
++    }
++    #[cfg(windows)]
++    {
++        // SAFETY: this parameterless query returns a LANGID by value.
++        let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
++        // The lower ten bits identify the primary language across regional variants.
++        if id & 0x03ff == 0x07 {
++            return &DE;
++        }
++    }
++    &EN
++}
++
++fn labels_for(language: &str) -> &'static TelegramLabels {
++    match language.split(['-', '_', '.']).next() {
++        Some(code) if code.eq_ignore_ascii_case("de") => &DE,
++        _ => &EN,
++    }
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(crate) enum TelegramAction {
++    Token,
++    Direct,
++    AddGroup,
++    RemoveGroup,
++    Reconnect,
++    Restart,
++}
++
++impl TelegramAction {
++    pub(crate) fn argument(self) -> &'static str {
++        match self {
++            Self::Token => "token",
++            Self::Direct => "direct",
++            Self::AddGroup => "add-group",
++            Self::RemoveGroup => "remove-group",
++            Self::Reconnect => "reconnect",
++            Self::Restart => "restart",
++        }
++    }
++}
++
++impl ChatWidget {
++    pub(super) fn open_telegram_menu(&mut self) {
++        self.open_telegram_menu_with_labels(telegram_labels());
++    }
++
++    fn open_telegram_menu_with_labels(&mut self, labels: &TelegramLabels) {
++        use TelegramAction::*;
++        let items = [Token, Direct, AddGroup, RemoveGroup, Reconnect, Restart]
++            .into_iter()
++            .zip(labels.actions)
++            .map(|(action, label)| SelectionItem {
++                name: label.into(),
++                actions: vec![Box::new(move |tx| {
++                    tx.send(AppEvent::TelegramSettings(action))
++                })],
++                dismiss_on_select: true,
++                ..Default::default()
++            })
++            .collect();
++        self.bottom_pane.show_selection_view(SelectionViewParams {
++            title: Some("Telegram".into()),
++            footer_hint: Some(picker_hint_line_with_labels(
++                &self.bottom_pane.keymap().list,
++                labels.select,
++                labels.back,
++            )),
++            items,
++            ..SelectionViewParams::picker()
++        });
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::chatwidget::tests::make_chatwidget_manual_with_sender;
++    use crate::chatwidget::tests::render_bottom_popup;
++
++    #[test]
++    fn telegram_menu_tui_preference() {
++        let home = tempfile::tempdir().unwrap();
++        let path = home.path().join("tui.toml");
++        assert!(tui_labels(home.path()).is_none());
++        for (text, expected) in [
++            ("\u{feff}ui_locale = \"de-AT\" # preferred", Some(DE.select)),
++            ("ui_locale = 'en'", Some(EN.select)),
++            ("ui_locale = 'auto'", None),
++            ("[other]\nui_locale = 'de'", None),
++            ("ui_locale = 42", None),
++            ("invalid", None),
++        ] {
++            std::fs::write(&path, text).unwrap();
++            assert_eq!(
++                tui_labels(home.path()).map(|labels| labels.select),
++                expected
++            );
++        }
++    }
++
++    #[tokio::test]
++    async fn telegram_menu_language_and_hints() {
++        for (locale, expected) in [
++            ("de-AT", &DE),
++            ("DE_de.UTF-8", &DE),
++            ("de", &DE),
++            ("en-US", &EN),
++            ("fr", &EN),
++        ] {
++            let (mut chat, _tx, _rx, _op_rx) = make_chatwidget_manual_with_sender().await;
++            chat.open_telegram_menu_with_labels(labels_for(locale));
++            let popup = render_bottom_popup(&chat, 80);
++            for label in expected.actions {
++                assert!(popup.contains(label), "{popup}");
++            }
++            assert!(popup.contains(expected.select), "{popup}");
++            assert!(popup.contains(expected.back), "{popup}");
++        }
++    }
++}
+diff --git a/codex-rs/tui/src/chatwidget/tests/slash_commands.rs b/codex-rs/tui/src/chatwidget/tests/slash_commands.rs
+index fb8b5c2..3c98fc7 100644
+--- a/codex-rs/tui/src/chatwidget/tests/slash_commands.rs
++++ b/codex-rs/tui/src/chatwidget/tests/slash_commands.rs
+@@ -2993,6 +2993,29 @@ async fn slash_memory_maintenance_reports_stubbed_feature() {
+     }
+ }
+ 
++#[tokio::test]
++async fn telegram_menu_stays_local_and_escape_cancels() {
++    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(None).await;
++    chat.thread_id = Some(ThreadId::new());
++    assert_eq!(SlashCommand::Telegram.command(), "telegram");
++    assert!(!SlashCommand::Telegram.supports_inline_args());
++    chat.dispatch_command(SlashCommand::Telegram);
++    assert!(!chat.bottom_pane.no_modal_or_popup_active());
++    chat.handle_key_event(KeyCode::Esc.into());
++    assert!(chat.bottom_pane.no_modal_or_popup_active());
++    assert!(rx.try_recv().is_err());
++    chat.dispatch_command(SlashCommand::Telegram);
++    chat.handle_key_event(KeyCode::Down.into());
++    chat.handle_key_event(KeyCode::Enter.into());
++    assert_matches!(
++        rx.try_recv(),
++        Ok(AppEvent::TelegramSettings(
++            crate::chatwidget::TelegramAction::Direct
++        ))
++    );
++    assert!(op_rx.try_recv().is_err());
++}
++
+ #[tokio::test]
+ async fn slash_mcp_requests_inventory_via_app_server() {
+     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+diff --git a/codex-rs/tui/src/slash_command.rs b/codex-rs/tui/src/slash_command.rs
+index 443f26d..d531d3b 100644
+--- a/codex-rs/tui/src/slash_command.rs
++++ b/codex-rs/tui/src/slash_command.rs
+@@ -69,6 +69,7 @@ pub enum SlashCommand {
+     #[strum(to_string = "pets", serialize = "pet")]
+     Pets,
+     Mcp,
++    Telegram,
+     Apps,
+     Plugins,
+     Logout,
+@@ -159,6 +160,7 @@ impl SlashCommand {
+             }
+             SlashCommand::Apps => "manage apps",
+             SlashCommand::Plugins => "browse plugins",
++            SlashCommand::Telegram => crate::chatwidget::telegram_labels().description,
+             SlashCommand::Logout => "log out of Codex",
+             SlashCommand::Rollout => "print the rollout file path",
+             SlashCommand::TestApproval => "test approval request",
+@@ -290,6 +292,7 @@ impl SlashCommand {
+             | SlashCommand::Mention
+             | SlashCommand::Skills
+             | SlashCommand::Hooks
++            | SlashCommand::Telegram
+             | SlashCommand::Status
+             | SlashCommand::Daemon
+             | SlashCommand::Rc
+@@ -324,6 +327,7 @@ impl SlashCommand {
+     fn is_visible(self) -> bool {
+         match self {
+             SlashCommand::Copy => !cfg!(target_os = "android"),
++            SlashCommand::Telegram => cfg!(windows),
+             SlashCommand::App => cfg!(any(target_os = "macos", target_os = "windows")),
+             SlashCommand::Voice => true,
+             SlashCommand::Rollout | SlashCommand::TestApproval => cfg!(debug_assertions),

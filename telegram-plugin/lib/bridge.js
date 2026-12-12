@@ -2173,8 +2173,12 @@ function normalizeTelegramThreadId(value) {
   return String(value || "").trim();
 }
 
-function isAllowedChat(config, inbound) {
+export function isAllowedChat(config, inbound) {
   const allowed = Array.isArray(config.allowedChatIds) ? config.allowedChatIds : [];
+  if (config.menuManaged) {
+    const id = String(inbound?.chatId || "");
+    return allowed.includes(id) && (id.startsWith("-") || String(inbound?.userId) === id);
+  }
   if (allowed.length === 0) {
     return true;
   }
@@ -3116,6 +3120,9 @@ async function sendOutboundChunks(config, state, options) {
 
   for (let index = 0; index < chunks.length; index += 1) {
     const chunk = chunks[index];
+    if (config.menuManaged && !loadConfig().allowedChatIds.includes(chatId)) {
+      throw new Error("Telegram chat is not allowed.");
+    }
     const result = await sendMessage(config, {
       chatId,
       text: chunk,
@@ -3231,7 +3238,7 @@ export async function pollOnce() {
       continue;
     }
     const inbound = normalizeInbound(message, updateType);
-    if (!isAllowedChat(config, inbound)) {
+    if (!isAllowedChat(config, inbound) || (config.menuManaged && !isAllowedChat(loadConfig(), inbound))) {
       ignored += 1;
       appendLog(config.paths.activityFile, `IGNORED chat=${inbound.chatId} user=${inbound.userId || "-"} message=${inbound.messageId}`);
       continue;
@@ -3277,6 +3284,10 @@ export async function pollOnce() {
       }).catch(() => {});
     }
     await stageTelegramAttachment(config, inbound);
+    if (config.menuManaged && !isAllowedChat(loadConfig(), inbound)) {
+      ignored += 1;
+      continue;
+    }
     state.queue.push(inbound);
     state.lastInbound = inbound;
     appendJsonl(config.paths.inboxFile, inbound);
@@ -3702,7 +3713,8 @@ export async function injectNext(threadId, options = {}) {
     };
   }
 
-  const next = selectNextQueuedEntry(state.queue || [], {
+  const queue = state.queue || [];
+  const next = selectNextQueuedEntry(config.menuManaged ? queue.filter(item => isAllowedChat(config, item)) : queue, {
     auto,
     dispatchMode: config.dispatchMode,
     submitAllQueued: shouldSubmitEveryAllowedMessage(config)

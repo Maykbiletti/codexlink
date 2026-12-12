@@ -9,7 +9,11 @@
     "codexlink": "bin/blun-codex.js"
   },
   "files": [
-    "bin/",
+    "bin/blun-codex.js",
+    "bin/codexlink-telegram.ps1",
+    "build-telegram-tui.ps1",
+    "codex-0.172.0-lock.patch",
+    "codex-0.172.0-telegram.patch",
     "profiles/default.json",
     "telegram-plugin/",
     "README.md",
