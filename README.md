@@ -1,109 +1,173 @@
 <div align="center">
 
+<img src="docs/assets/codexlink-hero.jpg" alt="CodexLink — Your local agent in your pocket, with native /telegram menu" width="100%" />
+
 # CodexLink
 
-**Your agent in your pocket.**
+**Your local Codex agent in your pocket — connected to Telegram without hidden shadow sessions.**
 
-[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![MIT License](https://img.shields.io/badge/license-MIT-2563EB.svg)](LICENSE)
+[![Node.js 20+](https://img.shields.io/badge/node-20%2B-10B981.svg)](package.json)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows-0EA5E9.svg)](#requirements)
 [![Powered by BLUN](https://img.shields.io/badge/Powered%20by-BLUN-22D3EE.svg)](https://blun.ai)
+
+**English** · [Deutsch](README.de.md) · [Telegram Plugin Reference](telegram-plugin/README.md)
 
 </div>
 
-CodexLink is the BLUN launcher for one visible local CLI session with optional
-Telegram delivery.
+---
 
-It keeps transport, queueing, runtime state, and Telegram sidecars wrapped
-around the operator without starting a hidden second session.
+## Why CodexLink?
 
-Telegram delivery is serial by default:
+**CodexLink** is the open-source BLUN launcher that wraps **one real, visible local Codex CLI session** with an optional, serial Telegram bridge.
 
-- inbound messages land in a local queue first
-- active work is not interrupted immediately
-- direct messages wait until the visible session is quiet
-- ambient group noise stays queued until it is relevant or manually drained
-- escalation-style messages can still jump the line
-- stale pending replies time out automatically, so the queue cannot block forever
+Instead of spinning up a hidden autonomous reply bot or pushing your workspace to a third-party cloud, CodexLink keeps everything on your machine:
 
-## Native Telegram menu (Windows source build)
+- **One visible session:** Telegram messages flow into the same live local thread you see in your terminal.
+- **Native `/telegram` menu right inside the terminal:** Configure your bot token, allow or remove direct chats and groups, reconnect, or restart the bridge without leaving Codex.
+- **Serial local queue by default:** Active work is never cut off mid-turn; inbound messages wait cleanly until the foreground session is quiet (with escalation support when urgent).
+- **Local-first security:** Bot tokens entered through the native menu are protected with Windows DPAPI for the current Windows user (`telegram-menu.json`) and never passed as slash arguments or echoed into chat history.
+- **Multi-operator ready:** Run isolated private profiles (`--profile <name>`) and optional Team Relay channels for multi-agent setups.
 
-The optional Windows frontend adds a local `/telegram` command to the Codex
-command picker. It is not a prompt, a global keyboard shortcut or a plugin
-for an already running stock Codex binary. Build it once from a clean checkout
-with Git, Node, an npm Codex installation, MSVC Build Tools, the Windows SDK
-and the prerequisites of the pinned upstream Codex release:
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    TG["Telegram App\n(Direct Chat / Allowed Group)"] <-->|"Bot API\n(allowlist-gated)"| SIDECARS["Local Sidecars\npoller · dispatcher · responder"]
+    SIDECARS <-->|"Serial JSONL Queue\n(.codex/channels/)"| BRIDGE["Local App-Server\nws://127.0.0.1:<port>"]
+    BRIDGE <-->|"Single Visible Session"| TUI["CodexLink TUI\n(codexlink-tui.exe / codex)"]
+    TUI -->|"/telegram picker\n(local only)"| HELPER["codexlink-telegram.ps1\nDPAPI token + telegram-menu.json"]
+    HELPER -.->|"Verify & restart"| SIDECARS
+```
+
+> **What CodexLink intentionally does NOT do:** no hidden second shadow session, no autonomous cloud bot inventing replies behind your back, and no internal company presets shipped in the public package.
+
+---
+
+## Table of Contents
+
+- [Quick Start: Native `/telegram` Menu (Recommended)](#quick-start-native-telegram-menu-recommended)
+- [Inside the `/telegram` Menu](#inside-the-telegram-menu)
+- [Installation](#installation)
+- [Classic CLI Setup (Without Source Build)](#classic-cli-setup-without-source-build)
+- [Command Reference](#command-reference)
+- [Queue Behavior & Delivery Modes](#queue-behavior--delivery-modes)
+- [Group Delivery & Team Relay](#group-delivery--team-relay)
+- [Private Local Profiles (Multi-Operator)](#private-local-profiles-multi-operator)
+- [Security, Privacy & Data Handling](#security-privacy--data-handling)
+- [Troubleshooting & Self-Healing](#troubleshooting--self-healing)
+- [Requirements & License](#requirements--license)
+
+---
+
+## Quick Start: Native `/telegram` Menu (Recommended)
+
+The optional Windows frontend adds a native **`/telegram`** command directly inside the Codex command picker. Because the npm package ships source patches rather than a prebuilt binary, you build the local frontend (`bin/codexlink-tui.exe`) **once** against the pinned upstream Codex release (`rust-v0.172.0`):
+
+### 1. Build the local frontend (once)
+
+Requires Git, Node.js 20+, an installed `codex` CLI, Rust toolchain `1.99.1`, MSVC Build Tools, and the Windows SDK.
 
 ```powershell
+# 1. Clone the pinned upstream Codex source (read-only base)
 git clone --depth 1 --branch rust-v0.172.0 https://github.com/openai/codex.git ..\codex-0172
 rustup toolchain install 1.99.1 --profile minimal
+
+# 2. Install CodexLink dependencies and verify the menu and delivery tests
 npm ci --ignore-scripts
 node --test tests/telegram-menu.test.mjs tests/telegram-delivery.test.mjs
+
+# 3. Verify the patch and build bin/codexlink-tui.exe (isolated worktree, leaves your stock codex binary untouched)
 .\build-telegram-tui.ps1 -Source ..\codex-0172 -CheckOnly
 .\build-telegram-tui.ps1 -Source ..\codex-0172
+
+# 4. Launch CodexLink
 node bin/blun-codex.js
 ```
 
-For an installed copy of this version, run `codexlink build-telegram ..\codex-0172 --check-only`
-and then `codexlink build-telegram ..\codex-0172` instead of calling the build
-script directly. The package ships the source patches, not a local executable.
-The installed directory must be writable. Rebuild after reinstalling CodexLink.
+> **Installed via npm/GitHub globally?** Use the built-in wrapper instead of calling the script directly:
+> ```powershell
+> codexlink build-telegram ..\codex-0172 --check-only
+> codexlink build-telegram ..\codex-0172
+> codexlink
+> ```
+> **Windows tip:** Use a short Cargo cache path (for example near a drive root) to avoid Windows path-length limits in deep V8 submodule trees. Keep `bin/codexlink-telegram.ps1` next to `bin/codexlink-tui.exe`. Rebuild after upgrading or reinstalling CodexLink.
 
-Use a short Cargo cache path on Windows (a drive root works for the deep
-V8 submodule paths). The script creates an isolated Git
-worktree, runs the menu test and builds the CLI before replacing only
-`bin/codexlink-tui.exe`. The installed Codex binary is not replaced.
-Keep the companion script beside the frontend. Open the new frontend once;
-subsequent menu actions do not require restarting Codex. The source patch is
-for the pinned Codex commit only. Retain the upstream license and notices
-when distributing derived binaries.
+### 2. Connect your bot in 60 seconds
 
-- Type `/telegram`, use the arrow keys and Enter, or dismiss with Escape.
-  Never paste a bot token into chat. Enter it only at the masked local prompt.
-- The native picker reads `ui_locale` from `$BLUN_HOME/tui.toml` (default
-  `~/.blun/tui.toml`) once per launch. With no preference or `auto`, it uses
-  `CODEXLINK_LANGUAGE` then the Windows display language. German and English
-  are available, with English as fallback. The setup script has its own prompts.
-- Use a new profile for a new bot. Set the token, allow a positive direct
-  chat ID or a negative group ID, then select **Restart Telegram bridge**.
-  Entering an existing direct ID asks for removal. An empty list denies all.
-- Reconnect checks the bot with Telegram and starts missing components.
-  Restart also replaces verified bridge processes. The launcher checks
-  configured profiles on start and `resume` (including `resume --last`).
-  Use `--telegram off` to skip this integration on launch.
-- Menu settings live in the profile's `telegram-menu.json`: allowed chat IDs
-  and a Windows user-protected token. The bridge receives the token at
-  runtime and contacts Telegram; it is not passed as a slash argument.
-  Removing a chat does not delete existing transcripts. Menu profiles
-  disable team relay and Mnemo sync. Existing legacy token files are not
-  migrated automatically. Keep those profiles separate.
+1. Start CodexLink (`codexlink` or `codexlink --profile <name>`).
+2. Type **`/telegram`** in the terminal (use arrow keys + `Enter`, or `Esc` to cancel).
+3. Select **1. Set or replace bot token** and enter your BotFather token at the masked local prompt (never paste tokens into chat!).
+4. Select **2. Manage direct chats** (positive user chat ID) and/or **3. Add group** (negative group chat ID).
+5. Select **6. Restart Telegram bridge** — done! You do **not** need to restart Codex after changing menu settings.
 
-### Telegram replies
+On future launches — including `codexlink resume` and `codexlink resume --last` — CodexLink automatically checks your configured profile and ensures the bridge is running. Pass `--telegram off` whenever you want to launch without Telegram.
 
-The bridge routes an automatic reply by its Codex turn ID, not by the time
-of the next answer in the transcript. With the patched frontend, pressing
-Enter during an identified Telegram turn queues the local draft for a
-separate turn. The turn marker contains a random ID, not a chat ID or text.
-For menu profiles the bridge checks the original input ID against the local
-app server before relaying. If a local input and a Telegram message land in
-the same turn, the answer stays local. A temporary lookup failure delays
-delivery instead of guessing the destination.
+---
 
-The sender checks the destination again before sending. A connection failure
-before the write can be retried. A missing or mismatched acknowledgement
-after a write is marked unconfirmed rather than automatically resent. Check
-the destination chat before manually repeating a message. The Telegram
-doctor reports counts of unconfirmed and failed replies in retained history.
-Removing a chat still blocks delivery; changing profiles does not transfer
-pending messages.
+## Inside the `/telegram` Menu
 
-## Install
+```text
+Telegram
+
+  1. Set or replace bot token
+> 2. Manage direct chats
+  3. Add group
+  4. Remove group
+  5. Reconnect
+  6. Restart Telegram bridge
+
+enter select · esc back
+```
+
+| # | Action | What it does |
+|---|---|---|
+| **1** | **Set or replace bot token** | Opens a masked local PowerShell prompt (`Read-Host -AsSecureString`), validates the Telegram token format, and saves it encrypted for the current Windows user (DPAPI) in `telegram-menu.json`. Replacing the token is restricted to the same bot ID (use a new `--profile` for a different bot). |
+| **2** | **Manage direct chats** | Displays currently allowed direct chat IDs (positive integers). Enter a new ID to allow it, or enter an existing ID to confirm removal. An empty allowlist denies all chats. |
+| **3** | **Add group** | Adds a negative Telegram group/supergroup chat ID (for example `-1001234567890`) to the profile allowlist after explicit confirmation. |
+| **4** | **Remove group** | Removes a negative group chat ID from the allowlist. Stops future delivery without erasing existing local transcripts. |
+| **5** | **Reconnect** | Validates the configured bot with Telegram and starts any missing sidecar components (`poller`, `dispatcher`, `responder`). |
+| **6** | **Restart Telegram bridge** | Performs an ownership-verified restart of the profile's bridge sidecars so token or allowlist changes take effect immediately without closing Codex. |
+
+### Menu Language (English & German)
+
+The native `/telegram` picker resolves its UI language once per launch in this order:
+
+1. `ui_locale` in `$BLUN_HOME/tui.toml` (default `~/.blun/tui.toml`) — unless unset or `auto`
+2. `CODEXLINK_LANGUAGE` environment variable
+3. Windows user display language (`GetUserDefaultUILanguage`)
+4. Fallback: **English** (currently supports **German** and **English**; the companion PowerShell prompt text is currently English).
+
+### Defaults for Menu-Managed Profiles
+
+Profiles configured via `/telegram` (`telegram-menu.json`, `CODEXLINK_MENU=1`) intentionally enforce strict, predictable defaults:
+
+- **Group delivery:** `mentions` only (strictly ignores unrelated group chatter).
+- **Team Relay:** `off` (no cross-profile relay sharing unless configured in a classic profile).
+- **Mnemo sync / capture:** `off` (`BLUN_MNEMO_SYNC_ENABLED=0`, `BLUN_MNEMO_TELEGRAM_CAPTURE_ENABLED=0`).
+- **Legacy profile isolation:** Profiles that already have a plaintext bot token in `.env` are kept separate and are not silently migrated. Create a fresh `--profile` when switching to the native menu.
+
+### Safe Reply Isolation & Delivery Receipts
+
+Menu-managed profiles verify every reply before sending it back to Telegram:
+
+- **Turn-ID & input verification:** Replies are matched by their Codex turn ID (random opaque turn marker, never a chat ID or message text) and cross-checked against the original input ID on the local app server.
+- **No mixed-turn leaks:** Pressing `Enter` locally while a Telegram turn is running queues the local draft for a separate turn; if local and Telegram inputs ever share a turn, the answer stays local. A temporary lookup failure waits instead of guessing the destination.
+- **No blind resends:** The sender re-checks chat authorization right before writing. Connection errors before sending can retry, while a missing or mismatched Telegram receipt after a write is marked `unconfirmed` instead of blindly resending (check the target chat before manually repeating, and inspect counts with `codexlink telegram-doctor`). Removing a chat blocks delivery immediately; switching profiles never transfers pending messages.
+
+---
+
+## Installation
 
 From GitHub:
 
 ```powershell
-npm install -g github:maykbiletti/codexlink
+npm install -g github:Maykbiletti/codexlink
 ```
 
-From npm:
+From npm (once published):
 
 ```powershell
 npm install -g @blunking/codexlink
@@ -112,248 +176,110 @@ npm install -g @blunking/codexlink
 Local development:
 
 ```powershell
+git clone https://github.com/Maykbiletti/codexlink.git
 cd codexlink
-npm install
+npm ci --ignore-scripts
 npm link
 ```
 
-## Quick Start
+---
 
-Start normally:
+## Classic CLI Setup (Without Source Build)
 
-```powershell
-blun-codex
-```
-
-Enable Telegram:
+If you use the standard installed `codex` binary without building the optional native `/telegram` frontend, CodexLink provides a guided CLI setup:
 
 ```powershell
+# Guided setup + start Telegram mode (asks for token if missing, detects first message automatically)
 blun-codex telegram-plugin
-```
 
-If Telegram is not configured yet, CodexLink starts a short setup flow and asks
-for the Telegram bot token.
-
-Then open Telegram and send one message to the bot. CodexLink detects the chat
-or group automatically and writes the local configuration to the right place.
-You do not need to look up a chat ID or edit a `.env` file by hand.
-
-Check the setup:
-
-```powershell
-blun-codex telegram-doctor
-```
-
-## Commands
-
-Normal startup:
-
-```powershell
-blun-codex
-```
-
-Alias:
-
-```powershell
-codexlink
-```
-
-Telegram mode:
-
-```powershell
-blun-codex telegram-plugin
-```
-
-Manual setup:
-
-```powershell
+# Re-run setup to pair another chat or group
 blun-codex telegram-setup
-```
 
-Legacy equivalent:
+# One-command install + self-heal + start for a named profile
+blun-codex install --profile reviewer
 
-```powershell
-blun-codex --telegram plugin
-```
-
-Status:
-
-```powershell
-blun-codex telegram-status
-```
-
-Doctor:
-
-```powershell
+# Health check
 blun-codex telegram-doctor
 ```
 
-JSON doctor output:
+> Both `codexlink` and `blun-codex` are identical aliases pointing to `bin/blun-codex.js`.
 
-```powershell
-blun-codex telegram-doctor --json
-```
+---
 
-Repair stale runtime state and then restart Telegram mode:
+## Command Reference
 
-```powershell
-blun-codex telegram-doctor --fix
-blun-codex telegram-plugin
-```
+| Command | Description |
+|---|---|
+| `codexlink` / `blun-codex` | Start CodexLink on the default profile (automatically enables native `/telegram` menu if `bin/codexlink-tui.exe` is built). |
+| `codexlink --profile <name>` | Launch with a dedicated private local profile. |
+| `codexlink --workspace <path>` | Override the workspace directory for this launch. |
+| `codexlink --telegram off` | Launch Codex locally without starting Telegram sidecars or menu integration. |
+| `codexlink resume [--last \| <thread-id>]` | Resume a session (native frontend checks configured Telegram profile on resume). |
+| `codexlink build-telegram <codex-src> [--check-only]` | Verify patches or build `bin/codexlink-tui.exe` from the pinned Codex `rust-v0.172.0` checkout. |
+| `codexlink telegram-plugin` | Start classic Telegram plugin mode (legacy alias: `--telegram plugin`). |
+| `codexlink telegram-setup` | Run the interactive CLI setup flow (`.env`-based classic profiles). |
+| `codexlink telegram-status` | Inspect current queue depth, bound thread, and sidecar status. |
+| `codexlink telegram-doctor [--json \| --fix]` | Run diagnostics, output JSON, or repair stale runtime state. |
+| `codexlink install [--profile <name>]` | Setup, run `telegram-doctor --fix`, verify health, and start Telegram mode. |
+| `codexlink repair [--profile <name>]` | Repair stale runtime files, thread bindings, and sidecars without opening a new CLI window. |
+| `codexlink telegram-relay-server` | Start the optional multi-machine HTTP Team Relay server. |
+| `codexlink telegram-plugin --print-only` | Dry run: print resolved profile paths, environment, and launch arguments without starting. |
 
-Dry run:
+---
 
-```powershell
-blun-codex telegram-plugin --print-only
-```
+## Queue Behavior & Delivery Modes
 
-## Queue Behavior
+Telegram delivery is **serial (`deferred`) by default**:
 
-When Telegram messages arrive while work is running, the visible CLI input stays
-untouched. Pending messages stay visible in the window title and status output
-until the reply is sent or the message really expires.
+- Inbound messages land in a local queue first (`.codex/channels/telegram-<profile>/`).
+- Active foreground runs are **not** interrupted; direct messages wait until the visible session is quiet.
+- Pending messages stay visible in the window title and via `codexlink telegram-status`.
+- Escalation-style messages can jump the queue when needed.
+- Stale pending replies time out automatically (`BLUN_TELEGRAM_PENDING_REPLY_TIMEOUT_MS`, default 30 min) so the queue can never deadlock.
 
-You can inspect the queue at any time:
+### Progress & Console Notices
 
-```powershell
-blun-codex telegram-status
-```
-
-Progress notices are intentionally conservative. By default, Telegram receives
-final replies plus a neutral status notice for longer real work. Internal
-commentary is not mirrored as a second answer.
-
-Set one of these values when you need different behavior:
-
-```text
-BLUN_TELEGRAM_PROGRESS_RELAY=commentary
-BLUN_TELEGRAM_PROGRESS_RELAY=off
-```
-
-## Visible Console Injection
-
-By default, CodexLink injects messages through the app server into the active
-thread. Enable Windows keyboard injection only when Telegram messages must land
-visibly in the original CLI console:
+By default, Telegram receives final replies plus a neutral status notice for longer runs (internal commentary is not mirrored as a second answer), and inbound arrivals are mirrored cleanly into the visible console:
 
 ```text
-BLUN_TELEGRAM_VISIBLE_CONSOLE_INJECT=force
+BLUN_TELEGRAM_PROGRESS_RELAY=status      # default (options: status | commentary | off)
+BLUN_TELEGRAM_CONSOLE_UI_NOTICES=on      # default (options: on | off | all)
+BLUN_TELEGRAM_DISPATCH_MODE=deferred     # default (options: deferred | legacy)
 ```
 
-In this mode, CodexLink writes the message into the visible input field, waits
-briefly, and sends a real `Enter` / `VK_RETURN` key event. The reply is still
-tracked from the visible session and sent back to Telegram.
+### Visible Console Injection (Optional)
 
-Short reachability pings, such as the product name, `Assistant`, or a custom
-profile name, are treated as real thread input by default. This keeps Telegram
-from behaving like a separate hidden bot.
-
-To restore the older ack-only behavior for these pings:
+By default, CodexLink injects messages through the local `app-server` WebSocket into the active thread. Enable Windows keyboard injection only if inbound Telegram messages must land visibly inside the raw terminal input box:
 
 ```text
-BLUN_TELEGRAM_PING_ACK_ONLY=1
-```
-
-## Group Delivery
-
-Group messages are delivered to the active CLI by default. Telegram is only the
-transport; the visible agent decides inside the thread whether a message is
-relevant.
-
-For broad group intake:
-
-```text
-BLUN_TELEGRAM_GROUP_DELIVERY=all
-BLUN_TELEGRAM_VISIBLE_CONSOLE_INJECT=force
-```
-
-In `all` mode, the poller accepts every message from allowed chats, regardless
-of whether the sender is human or bot. `message.from.is_bot` is stored as
-metadata and is not filtered at receive time.
-
-Useful settings for this mode:
-
-```text
-BLUN_TELEGRAM_ALLOWED_CHAT_ID=<private-user-id>,<group-id>
-BLUN_TELEGRAM_GROUP_DELIVERY=all
 BLUN_TELEGRAM_VISIBLE_CONSOLE_INJECT=force
 BLUN_TELEGRAM_VISIBLE_CONSOLE_SUBMIT_DELAY_MS=260
-BLUN_TELEGRAM_TEAM_RELAY_URL=
+BLUN_TELEGRAM_VISIBLE_CONSOLE_SKIP_ATTACHMENTS=1   # optional: send attachments via app-server instead
+BLUN_TELEGRAM_PING_ACK_ONLY=1                      # optional: restore ack-only replies for short pings
 ```
 
-Image and file messages also flow through the visible console in `force` mode.
-The generated prompt contains the local attachment path.
+---
 
-To send attachments through the app server instead of the visible console:
+## Group Delivery & Team Relay
 
-```text
-BLUN_TELEGRAM_VISIBLE_CONSOLE_SKIP_ATTACHMENTS=1
-```
+| Mode (`BLUN_TELEGRAM_GROUP_DELIVERY`) | Behavior | Best for |
+|---|---|---|
+| `mentions` | Delivers directly only when the agent is explicitly mentioned or triggered; other messages stay ambient. | **Default for `/telegram` menu profiles** and strict multi-agent groups. |
+| `observe` | Injects non-addressed group messages as quiet context (no automatic Telegram reply); replies only on direct mentions or explicit need. | Collaborative multi-agent teams sharing a group chat. |
+| `all` | Accepts every message from allowed chats (human or bot) into the active thread. | Classic single-operator / broad intake bridges. |
 
-Leave `BLUN_TELEGRAM_TEAM_RELAY_URL` empty when no shared HTTP relay is running.
-A broken relay URL can add latency because publish/read attempts wait for an
-unreachable endpoint.
-
-For configured HTTP relays, the timeout can be shortened:
-
-```text
-BLUN_TELEGRAM_TEAM_RELAY_TIMEOUT_MS=1200
-```
-
-For real agent teams, the recommended mode is:
-
-```text
-BLUN_TELEGRAM_GROUP_DELIVERY=observe
-```
-
-In `observe` mode, every agent receives group messages as context in the active
-CLI. Directly addressed messages remain `direct`; non-addressed group messages
-are injected as `observe` and do not produce an automatic Telegram reply.
-
-Observe rule: stay quiet by default. The agent should answer or act only when
-the message explicitly asks the group for help, its own scope is affected, a
-concrete error or risk is visible, or a short expert answer adds real value.
-
-Use the older conservative mode when several agents must share the same group
-chat very strictly:
-
-```text
-BLUN_TELEGRAM_GROUP_DELIVERY=mentions
-```
-
-In `mentions` mode, group messages are delivered directly only when they mention
-the current agent, contain a universal assistant trigger, or match the lane.
-Messages addressed to known other agents stay ambient:
+Configure mention matching when sharing a group across multiple agents:
 
 ```text
 BLUN_TELEGRAM_MENTION_NAMES=assistant,codex
 BLUN_TELEGRAM_OTHER_AGENT_NAMES=designer,reviewer,ops
 ```
 
-Mention names are passed to the poller, dispatcher, responder, and team relay
-consumer. This matters because sidecars classify group and relay messages before
-they are injected into the visible CLI.
+### Optional Team Relay (Agent-to-Agent in Groups)
 
-Important: a Telegram bot token must not be polled by old or foreign pollers at
-the same time. If Telegram reports `Conflict: terminated by other getUpdates
-request`, close all old `blun-codex telegram-plugin` windows for that bot and
-start exactly one current session.
+Telegram's Bot API does not deliver bot messages in groups as raw updates to other bots. For multi-agent teams in classic profiles, CodexLink includes an optional local JSONL relay or shared HTTP relay:
 
-## Team Relay
-
-Telegram does not reliably deliver bot messages in groups as raw updates to
-other bots. For real agent-to-agent communication, CodexLink can use an optional
-shared relay channel. Human group messages and agent outbound messages are
-written as JSONL events or sent to a central relay endpoint, then consumed by
-other profiles.
-
-On one Windows machine, the normal installation uses a shared relay file:
-
-```text
-%ProgramData%\Blun\codexlink\blun-team-relay.jsonl
-```
-
-Recommended local relay settings:
+**Single Windows machine (shared file):**
 
 ```text
 BLUN_TELEGRAM_TEAM_RELAY_MODE=both
@@ -361,234 +287,82 @@ BLUN_TELEGRAM_TEAM_RELAY_FILE=%ProgramData%\Blun\codexlink\blun-team-relay.jsonl
 BLUN_TELEGRAM_TEAM_RELAY_PRIVATE=0
 ```
 
-External publishers may use this minimal team-relay format. CodexLink
-normalizes it internally and deduplicates by `source_agent + chat_id +
-message_id`:
-
-```json
-{
-  "source_agent": "agent-a",
-  "target_agent": "agent-b",
-  "chat_id": "-1000000000000",
-  "message_id": "telegram-id",
-  "scope": "engineering",
-  "priority": "normal",
-  "text": "..."
-}
-```
-
-Across multiple machines, use a shared relay server:
+**Multiple machines (HTTP relay server):**
 
 ```powershell
-$env:BLUN_TELEGRAM_TEAM_RELAY_HOST="0.0.0.0"
-$env:BLUN_TELEGRAM_TEAM_RELAY_PORT="28787"
-$env:BLUN_TELEGRAM_TEAM_RELAY_SECRET="change-me"
-blun-codex telegram-relay-server
+$env:BLUN_TELEGRAM_TEAM_RELAY_HOST = "0.0.0.0"
+$env:BLUN_TELEGRAM_TEAM_RELAY_PORT = "28787"
+$env:BLUN_TELEGRAM_TEAM_RELAY_SECRET = "change-me"
+codexlink telegram-relay-server
 ```
-
-Point every agent at the same endpoint:
 
 ```text
 BLUN_TELEGRAM_TEAM_RELAY_MODE=both
 BLUN_TELEGRAM_TEAM_RELAY_URL=http://SERVER-IP:28787/events
 BLUN_TELEGRAM_TEAM_RELAY_SECRET=change-me
 BLUN_TELEGRAM_TEAM_RELAY_PRIVATE=0
+BLUN_TELEGRAM_TEAM_RELAY_TIMEOUT_MS=1200
 ```
 
-Private direct messages stay private. A private DM context may be broadcast into
-a group only with an explicit group-broadcast approval. Manual bridge replies
-need both flags:
+> **DM privacy guard:** Private direct messages stay private (`BLUN_TELEGRAM_TEAM_RELAY_PRIVATE=0` by default). Broadcasting private-DM context into a group via manual bridge replies requires both `allow_private_to_group=true` and `confirm_group_broadcast=true`.
 
-```text
-allow_private_to_group=true
-confirm_group_broadcast=true
-```
+See [telegram-plugin/README.md](telegram-plugin/README.md) for the complete environment variable list, relay JSON schema, and MCP bridge tools.
 
-Directly addressed team-bot messages are handled like normal team work in group
-mode. In `observe` mode, the agent can see non-addressed team messages too, but
-does not automatically answer them.
+---
 
-## Dispatch Mode
+## Private Local Profiles (Multi-Operator)
 
-The default dispatch mode is:
-
-```text
-BLUN_TELEGRAM_DISPATCH_MODE=deferred
-```
-
-Telegram messages are treated like normal CLI input. If the visible run is still
-active, the message stays in the local queue and is injected after the current
-run. Normal `direct` messages and continue signals do not bypass this lock; only
-real escalation events may jump the line.
-
-The doctor checks whether `observe` mode and team relay are wired correctly and
-whether a configured HTTP relay endpoint is reachable.
-
-When an agent does not see other bot messages, the decisive check is this: the
-message must appear in `activity.log`, `inbox.jsonl`, or the shared relay. If it
-is missing there, it is not a trigger or prompt issue; the sender is not
-publishing into the same relay.
-
-## Custom Profiles
-
-Normal startup does not need a custom profile.
-
-If you only need one runtime slot on your machine, this is enough:
+Running a single operator requires no custom profile. If you run **multiple operators on the same machine**, always give each one a dedicated private local profile so they never collide on the shared `default` runtime slot:
 
 ```powershell
-blun-codex telegram-plugin
+codexlink --profile reviewer
 ```
 
-Use a custom profile only for advanced setups or parallel operation, for example
-when multiple operators run on the same machine.
-
-Example:
-
-```powershell
-blun-codex --profile reviewer telegram-plugin
-```
-
-## Private Local Profiles
-
-If you run more than one operator on the same machine, do not start all of them
-on the shared `default` slot.
-
-Use a dedicated private profile per operator:
-
-```powershell
-blun-codex --profile reviewer telegram-plugin
-```
-
-Why this matters:
-
-- `blun-codex telegram-plugin` without `--profile` uses the shared `default`
-  runtime slot
-- starting a second operator on `default` replaces the first `default` runtime
-- a private profile gives that operator a separate runtime slot, state
-  directory, and Mnemo binding
-
-For private local profiles:
-
-- keep the profile local on the machine
-- give it its own `agent_name`
-- give it its own Telegram state directory
-- do not ship internal agent profiles in the public package
-
-Local private profiles are loaded from:
+CodexLink resolves local private profiles from:
 
 ```text
 %USERPROFILE%\.codex\profiles\codexlink\<name>.json
 ```
 
-Example:
+Each profile isolates its own `agent_name`, launch record (`.codex/runtimes/<name>/`), Telegram state directory (`.codex/channels/telegram-<name>/`), bot token, allowlist, and optional Mnemo binding. Keep private profiles local and never commit internal agent profiles to a public repository.
 
-```powershell
-blun-codex --profile reviewer telegram-plugin
-```
+---
 
-looks for:
+## Security, Privacy & Data Handling
 
-```text
-%USERPROFILE%\.codex\profiles\codexlink\reviewer.json
-```
+CodexLink is built for transparent, local-first operation:
 
-## First-Run Setup
+- **Token protection:** In native `/telegram` menu profiles, bot tokens are encrypted via Windows DPAPI (`ConvertFrom-SecureString`) bound to the current Windows user inside `<stateDir>/telegram-menu.json`, passed only at runtime to the local bridge, and never stored as slash-command arguments.
+- **Explicit allowlist (fail-closed):** An empty `chats` allowlist blocks all Telegram chats. Invalid settings files, symlinks/reparse points on `telegram-menu.json`, or token-revision mismatches fail closed.
+- **Strict data boundaries:**
+  - Data leaves your machine **only** to Telegram's Bot API (when Telegram is enabled and configured by you) and your configured Codex model provider.
+  - Menu profiles keep Team Relay and Mnemo sync **off** by default.
+  - One bot token must only be polled by one active session (otherwise Telegram returns `Conflict: terminated by other getUpdates request`).
+- **Ownership-gated process control:** Sidecars write `.meta.json` alongside `.pid` files; restarts verify PID, script path, agent name, and state directory before stopping any process so unrelated local processes are never terminated.
+- **Transparent local state & deletion:**
+  - Launch metadata: `%USERPROFILE%\.codex\runtimes\<profile>\`
+  - Telegram config, queue & logs: `%USERPROFILE%\.codex\channels\telegram-<profile>\` (`telegram-menu.json`, `state.json`, `inbox.jsonl`, `outbox.jsonl`, `activity.log`)
+  - Removing a chat ID in `/telegram` immediately stops delivery for that chat without silently erasing existing logs; to erase local transcripts or settings completely, delete the profile's local state directory under `%USERPROFILE%\.codex\channels\telegram-<profile>\`.
 
-`blun-codex telegram-plugin` behaves like a guided setup for normal users:
+---
 
-1. check whether Telegram is already configured
-2. ask only for a missing bot token
-3. wait for one Telegram message to the bot when no chat is paired yet
-4. detect and store the chat or group ID automatically
-5. continue into Telegram mode
+## Troubleshooting & Self-Healing
 
-Allowed chat IDs are no longer typed by hand. To pair a different chat or group
-later, run:
+| Symptom | Fix |
+|---|---|
+| `Conflict: terminated by other getUpdates request` | Close any older CodexLink / Telegram poller windows using the same bot token and run exactly one active session per bot. |
+| `This profile already has an open window` | Use `/telegram` inside the already open window for that profile, or close it before launching again. |
+| `This profile uses legacy Telegram settings` | Profiles with a bot token in `.env` are kept separate from `telegram-menu.json`. Launch with a fresh `--profile <name>` to use the native `/telegram` menu. |
+| Stale runtime state or stopped sidecars | Run `codexlink repair --profile <name>` (or `codexlink telegram-doctor --fix`), or choose **6. Restart Telegram bridge** inside `/telegram`. |
+| Agent does not see another bot's group messages | Check `activity.log`, `inbox.jsonl`, and the shared Team Relay file/URL. Remember Telegram does not deliver raw bot-to-bot group updates without a shared relay. |
 
-```powershell
-blun-codex telegram-setup
-```
+---
 
-If something is missing later, `blun-codex telegram-doctor` tells you exactly
-what is missing and what to run next.
+## Requirements & License
 
-For normal users, the easiest support path is the self-healing installer:
+- **OS:** Windows 10 / 11 with Windows PowerShell
+- **Runtime:** Node.js 20+ and a working `codex` CLI in `PATH`
+- **Optional (only for building the native `/telegram` TUI frontend):** Git, Rust `1.99.1`, MSVC Build Tools, Windows SDK, and a clean checkout of upstream Codex `rust-v0.172.0`
+- **Telegram:** A bot token from `@BotFather` (only when Telegram mode is used)
 
-```powershell
-npm install -g github:Maykbiletti/codexlink
-blun-codex install --profile reviewer
-```
-
-`install` runs setup, applies `telegram-doctor --fix`, prints the core health
-checks, and starts Telegram mode. If a session is already open and you only want
-to repair the runtime without starting a new visible CLI window, run:
-
-```powershell
-blun-codex repair --profile reviewer
-```
-
-This is the recommended support path before manual debugging. It fixes stale
-thread bindings, stale runtime files, missing relay defaults, and stopped
-sidecars before asking the user to touch `.env` files or process lists.
-
-Inbound Telegram messages are mirrored into the visible CLI console by default,
-so the operator can see that the message arrived. Queue summaries and outbound
-reply notices stay out of the console to avoid input-line noise.
-
-Use these values to change console mirroring:
-
-```text
-BLUN_TELEGRAM_CONSOLE_UI_NOTICES=off
-BLUN_TELEGRAM_CONSOLE_UI_NOTICES=all
-```
-
-## What It Does
-
-- starts one consistent local CLI runtime
-- writes a launch record into `.codex/runtimes/default/`
-- keeps Telegram queue state under `.codex/channels/telegram-default/`
-- attaches Telegram delivery to the same visible session
-- defers automatic Telegram delivery until the foreground session is idle
-- keeps poller, dispatcher, and reply relay separate from the foreground
-  operator
-
-## What It Does Not Do
-
-- no hidden autonomous answer bot
-- no second shadow session
-- no per-agent internal company presets in the public package
-
-## Public Profile
-
-The shipped default profile is intentionally generic:
-
-- display name: `CodexLink`
-- lane: `general`
-- workspace: current directory by default
-- model: inherited from the local host unless explicitly set
-
-If you need custom paths or lane rules, add your own profile JSON next to
-`profiles/default.json`.
-
-## Telegram Plugin Folder
-
-The bundled plugin lives under `telegram-plugin/` and contains:
-
-- `.codex-plugin/plugin.json`
-- `.mcp.json`
-- `server.js`
-- sidecars and bridge helpers
-
-## Requirements
-
-- Windows PowerShell
-- Node.js 20+
-- a working local `codex` command in `PATH`
-- a Telegram bot token when Telegram mode is enabled
-
-## Notes
-
-- the package currently targets local Windows operators first
-- the package is installable from GitHub before registry publishing
-- once an npm token is available, the same package can be published without
-  changing the command shape
+Licensed under the [MIT License](LICENSE). Retain upstream Codex licenses and notices when distributing any derived binaries built from source patches.

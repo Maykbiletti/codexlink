@@ -1,82 +1,98 @@
 # CodexLink Telegram Plugin
 
-This is the bundled Telegram plugin for CodexLink.
+This is the bundled Telegram plugin for **CodexLink** — connecting one visible local Codex CLI session to Telegram with a serial local queue and strict chat allowlisting.
 
 It is intentionally **not** an autonomous answer bot.
 
-## What it does
+> Looking for the main quick start and native `/telegram` menu setup? See the root [README.md](../README.md) ([Deutsch](../README.de.md)).
 
-- polls Telegram updates into a local queue
-- stores inbound and outbound history under a local state directory
-- keeps private chats and group threads separated
-- binds a live thread id
-- injects private messages and, by default, group messages into the active app-server thread
-- steers active turns when the app-server supports it
-- keeps queued Telegram messages visible when they are waiting instead of ready to deliver
-- sends explicit manual replies from the visible operator session
-- supports strict mention-only group routing when `BLUN_TELEGRAM_GROUP_DELIVERY=mentions`
-- lets escalation-style messages bypass the normal idle queue
-- can publish and consume a shared team relay so bot-to-bot group messages do not depend on Telegram raw delivery
+---
 
-## What it does not do
+## What It Does
 
-- no hidden second session
-- no autonomous answer loop
-- no background reply worker pretending to be the operator
+- Polls Telegram updates into a local serial queue (`inbox.jsonl` / `state.json`).
+- Keeps inbound and outbound history cleanly under a local profile state directory.
+- Separates private direct chats and group threads strictly.
+- Binds the live visible `app-server` thread ID without opening a second shadow session.
+- Defers automatic delivery until the foreground session is idle (with escalation override when urgent).
+- Supports **native `/telegram` menu profiles** (`telegram-menu.json`, DPAPI-encrypted bot token) as well as classic `.env` profiles.
+- Supports strict mention-only group routing (`BLUN_TELEGRAM_GROUP_DELIVERY=mentions`), quiet team awareness (`observe`), or broad intake (`all`).
+- Supports an optional shared Team Relay (local JSONL file or HTTP server) for multi-agent group coordination.
 
-## State
+## What It Does Not Do
+
+- No hidden second shadow session.
+- No autonomous answer loop inventing replies behind the operator's back.
+- No unverified process termination (all sidecar restarts are ownership-gated via `.meta.json`).
+
+---
+
+## Configuration Modes: Native Menu vs. Classic `.env`
+
+### 1. Native `/telegram` Menu Mode (`telegram-menu.json`)
+
+When a profile is managed through the native `/telegram` picker (`bin/codexlink-telegram.ps1`, `CODEXLINK_MENU=1`):
+
+- Settings are stored in `<stateDir>/telegram-menu.json` (`version: 1`, `profile`, `chats`, `protectedToken`).
+- `protectedToken` is encrypted per Windows user via DPAPI (`ConvertFrom-SecureString`); the plaintext token is decrypted only in process memory at bridge start and verified against `CODEXLINK_TELEGRAM_REVISION` (SHA-256 of `protectedToken`).
+- If `telegram-menu.json` is malformed, uses a reparse point/symlink, has an empty `chats` array, or fails revision/profile verification, `loadConfig()` fails closed (`botToken = ""`, `chats = []`).
+- Menu-managed profiles automatically lock down these overrides in `lib/env.js`:
+  - `BLUN_TELEGRAM_PLUGIN_MODE=plugin`
+  - `BLUN_TELEGRAM_GROUP_DELIVERY=mentions`
+  - `BLUN_TELEGRAM_TEAM_RELAY_MODE=off`
+  - `BLUN_MNEMO_SYNC_ENABLED=0`
+  - `BLUN_MNEMO_TELEGRAM_CAPTURE_ENABLED=0`
+- Existing `.env` legacy token profiles are never migrated silently; keep legacy profiles and menu profiles separate.
+
+### 2. Classic `.env` Mode
 
 Default state directory:
 
-`%USERPROFILE%\\.codex\\channels\\codexlink-telegram`
+`%USERPROFILE%\.codex\channels\telegram-<profile>` (legacy fallback: `%USERPROFILE%\.codex\channels\codexlink-telegram`)
 
-Files created there:
+Files created in the state directory:
 
-- `.env`
-- `state.json`
-- `inbox.jsonl`
-- `outbox.jsonl`
-- `activity.log`
-- `prompts/`
-- `responses/`
-- `poller.pid`
-- `dispatcher.pid`
-- `responder.pid`
-- `team-relay.pid`
+- `telegram-menu.json` *(native menu profiles)* or `.env` *(classic profiles)*
+- `state.json`, `inbox.jsonl`, `outbox.jsonl`, `activity.log`
+- `prompts/`, `responses/`
+- `poller.pid`, `dispatcher.pid`, `responder.pid`, `team-relay.pid` *(each paired with `.meta.json` ownership metadata)*
 
-## Env
+---
 
-Copy `.env.example` to `.env` in the state directory or export env vars:
+## Environment Variables (Classic Profiles)
+
+Copy `.env.example` to `.env` in the state directory or export environment variables:
 
 - `BLUN_TELEGRAM_AGENT_NAME`
 - `BLUN_TELEGRAM_BOT_TOKEN`
 - `BLUN_TELEGRAM_ALLOWED_CHAT_ID` (`chatId` or comma-separated list like `123456789,-1001234567890`)
 - `BLUN_TELEGRAM_CODEX_BIN`
 - `BLUN_TELEGRAM_THREAD_ID`
-- `BLUN_TELEGRAM_RESUME_TIMEOUT_MS`
-- `BLUN_TELEGRAM_IDLE_COOLDOWN_MS`
-- `BLUN_TELEGRAM_PENDING_REPLY_TIMEOUT_MS`
-- `BLUN_TELEGRAM_PROGRESS_RELAY` (`status` by default, `commentary` to mirror commentary updates, `off` to disable progress notices)
-- `BLUN_TELEGRAM_DISPATCH_MODE` (`deferred` by default, `legacy` to restore eager dispatch)
-- `BLUN_TELEGRAM_GROUP_DELIVERY` (`all` by default for public/single-agent bridges, `observe` for team-wide context delivery without automatic replies, `mentions` for strict multi-agent routing)
-- `BLUN_TELEGRAM_TEAM_RELAY_MODE` (`both` by default, or `off`, `publish`, `consume`)
-- `BLUN_TELEGRAM_TEAM_RELAY_FILE` (defaults to `%ProgramData%\Blun\codexlink\blun-team-relay.jsonl` on Windows; use a shared absolute path for agents under different machines/accounts)
+- `BLUN_TELEGRAM_RESUME_TIMEOUT_MS` (default `15000`)
+- `BLUN_TELEGRAM_IDLE_COOLDOWN_MS` (default `3000`)
+- `BLUN_TELEGRAM_PENDING_REPLY_TIMEOUT_MS` (default `1800000`)
+- `BLUN_TELEGRAM_PROGRESS_RELAY` (`status` by default; `commentary` or `off`)
+- `BLUN_TELEGRAM_DISPATCH_MODE` (`deferred` by default; `legacy` for eager dispatch)
+- `BLUN_TELEGRAM_GROUP_DELIVERY` (`all` by default for classic bridges; `observe` for team-wide context without auto-replies; `mentions` for strict multi-agent routing)
+- `BLUN_TELEGRAM_TEAM_RELAY_MODE` (`both` by default; `off`, `publish`, or `consume`)
+- `BLUN_TELEGRAM_TEAM_RELAY_FILE` (defaults to `%ProgramData%\Blun\codexlink\blun-team-relay.jsonl` on Windows)
 - `BLUN_TELEGRAM_TEAM_RELAY_URL` (shared HTTP relay endpoint for multiple machines)
 - `BLUN_TELEGRAM_TEAM_RELAY_SECRET` (optional bearer secret for the shared HTTP relay)
-- `BLUN_TELEGRAM_TEAM_RELAY_PRIVATE` (`0` by default; private DMs are not shared)
-- `BLUN_TELEGRAM_TEAM_RELAY_START` (`tail` by default so enabling the relay does not replay old group history)
+- `BLUN_TELEGRAM_TEAM_RELAY_PRIVATE` (`0` by default; private DMs are never shared)
+- `BLUN_TELEGRAM_TEAM_RELAY_START` (`tail` by default so enabling the relay never replays old history)
 
-## Team relay
+---
 
-Telegram does not reliably deliver bot-to-bot group messages to every bot. CodexLink therefore supports a separate team relay:
+## Team Relay
 
-- every participating agent can publish inbound group messages it sees
-- every participating agent can publish its own outbound Telegram messages
-- every participating agent can consume the shared relay and, with `BLUN_TELEGRAM_GROUP_DELIVERY=observe`, receive all group messages as context while only replying to direct/scope-relevant work
-- private DMs stay private unless `BLUN_TELEGRAM_TEAM_RELAY_PRIVATE=1` is explicitly set
-- private-DM context cannot be sent into a group by accident; manual bridge replies need both `allow_private_to_group=true` and `confirm_group_broadcast=true`
+Telegram's Bot API does not reliably deliver bot-to-bot group messages to other bots. For multi-agent teams using classic profiles, CodexLink supports a separate Team Relay:
 
-Minimal local setup for multiple agents on one Windows machine is now the default. All agents use the shared ProgramData relay path unless `BLUN_TELEGRAM_TEAM_RELAY_FILE` or `BLUN_TELEGRAM_TEAM_RELAY_URL` is configured:
+- Every participating agent can publish inbound group messages it sees and its own outbound Telegram replies.
+- With `BLUN_TELEGRAM_GROUP_DELIVERY=observe`, agents receive non-addressed team messages as quiet situational context without creating automatic replies.
+- Private DMs stay private unless `BLUN_TELEGRAM_TEAM_RELAY_PRIVATE=1` is explicitly configured.
+- Private-DM context cannot leak into a group by accident; manual bridge replies require both `allow_private_to_group=true` and `confirm_group_broadcast=true`.
+
+Minimal local setup on one Windows machine:
 
 ```text
 BLUN_TELEGRAM_TEAM_RELAY_MODE=both
@@ -84,7 +100,7 @@ BLUN_TELEGRAM_TEAM_RELAY_FILE=%ProgramData%\Blun\codexlink\blun-team-relay.jsonl
 BLUN_TELEGRAM_TEAM_RELAY_PRIVATE=0
 ```
 
-External publishers can also write the minimal snake_case event format. CodexLink normalizes it to the internal camelCase format and deduplicates by `source_agent + chat_id + message_id`:
+Minimal external publisher JSON format (normalized internally and deduplicated by `source_agent + chat_id + message_id`):
 
 ```json
 {
@@ -98,15 +114,13 @@ External publishers can also write the minimal snake_case event format. CodexLin
 }
 ```
 
-The HTTP relay also accepts the same event wrapped as `{ "event": ... }`, `{ "payload": ... }`, `{ "data": ... }`, or `{ "message": ... }`. Invalid POSTs return the concrete missing required fields.
-
-For multiple machines, run one shared relay server and point every agent at the same URL:
+Multi-machine HTTP relay server:
 
 ```powershell
-$env:BLUN_TELEGRAM_TEAM_RELAY_HOST="0.0.0.0"
-$env:BLUN_TELEGRAM_TEAM_RELAY_PORT="28787"
-$env:BLUN_TELEGRAM_TEAM_RELAY_SECRET="change-me"
-blun-codex telegram-relay-server
+$env:BLUN_TELEGRAM_TEAM_RELAY_HOST = "0.0.0.0"
+$env:BLUN_TELEGRAM_TEAM_RELAY_PORT = "28787"
+$env:BLUN_TELEGRAM_TEAM_RELAY_SECRET = "change-me"
+codexlink telegram-relay-server
 ```
 
 ```text
@@ -116,29 +130,21 @@ BLUN_TELEGRAM_TEAM_RELAY_SECRET=change-me
 BLUN_TELEGRAM_TEAM_RELAY_PRIVATE=0
 ```
 
-Agent outbound messages should still publish to the relay, because Telegram may not expose those bot messages as raw updates to other bots.
+---
 
-Recommended team mode:
+## Public Trigger Model
 
-```text
-BLUN_TELEGRAM_GROUP_DELIVERY=observe
-```
+Public profiles work cleanly without private team names. Default neutral triggers include:
 
-In this mode direct messages and explicit agent mentions still behave as actionable work. Other group messages are injected as `observe` context so the agent can keep situational awareness, but CodexLink does not track an automatic Telegram reply for them.
+- Slash commands: `/ai`, `/ask`, `/debug`, `/fix`, `/review`, `/explain`, `/translate`, `/summarize`, `/analyze`
+- Mentions / names: `@ai`, `@assistant`, `@bot`, `assistant`, `gpt`, `codex`, `claude`, `openai`
+- Common multilingual natural-language phrases for help, debugging, fixes, reviews, translation, summarization, and analysis
 
-## Public trigger model
+Slash commands and `@` mentions are recommended because they stay explicit across every language.
 
-CodexLink keeps personal agent names, but public repos should also work without private names such as "Otto" or "Alfred".
+---
 
-Default neutral triggers include:
-
-- slash commands: `/ai`, `/ask`, `/debug`, `/fix`, `/review`, `/explain`, `/translate`, `/summarize`, `/analyze`
-- mentions or names: `@ai`, `@assistant`, `@bot`, `assistant`, `gpt`, `codex`, `claude`, `openai`
-- common natural phrases in multiple languages for help, explanation, debugging, fixes, review, translation, summarization, analysis, improvement, and optimization
-
-Slash commands and `@` mentions are the recommended universal path because they remain clear in every language. Natural-language triggers are best-effort multilingual shortcuts, not the sole routing contract.
-
-## Tools
+## MCP Bridge Tools
 
 - `bridge_status`
 - `bridge_bind_current_thread`
@@ -150,17 +156,14 @@ Slash commands and `@` mentions are the recommended universal path because they 
 - `bridge_team_relay_once`
 - `bridge_tail_activity`
 
-## Runtime split
+---
 
-- `poller.js` only fetches Telegram updates into the queue
-- `dispatcher.js` only retries queue delivery into the bound live thread after the current run is quiet
-- `responder.js` only relays finished answers back out
-- `team-relay-consumer.js` only reads the shared relay and queues relevant group messages
-- `team-relay-server.js` stores and serves shared relay events for machines that cannot share one local file
-- none of them are allowed to invent an answer on their own
+## Runtime Split & Process Ownership
 
-Sidecar restarts are ownership-gated. CodexLink writes a small `.meta.json`
-next to each pid file and only stops a running sidecar when the pid, script,
-agent name and state directory match that metadata. If ownership cannot be
-verified, the restart is skipped and logged instead of killing a possibly
-unrelated Node/Claude/agent process.
+- `poller.js` — fetches Telegram updates into the local queue.
+- `dispatcher.js` — delivers queued work into the bound live thread once the current turn is quiet.
+- `responder.js` — sends completed replies back to Telegram.
+- `team-relay-consumer.js` — reads the shared relay and queues relevant group events.
+- `team-relay-server.js` — serves shared relay events over HTTP across machines.
+
+Sidecar restarts are strictly ownership-gated: CodexLink writes `.meta.json` beside each `.pid` file and stops a running sidecar **only** when PID, script path, agent name, and state directory match. Unverified processes are skipped and logged instead of killed.
