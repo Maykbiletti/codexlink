@@ -71,7 +71,7 @@ node --test tests/telegram-menu.test.mjs tests/telegram-delivery.test.mjs
 node bin/blun-codex.js
 ```
 
-> **Global über GitHub/npm installiert?** Dann reicht der eingebaute Befehl:
+> **Global über GitHub installiert?** Dann reicht der eingebaute Befehl:
 > ```powershell
 > codexlink build-telegram ..\codex-0172 --check-only
 > codexlink build-telegram ..\codex-0172
@@ -148,9 +148,6 @@ Menü-Profile prüfen jede Antwort, bevor sie an Telegram zurückgesendet wird:
 ```powershell
 # Aus GitHub installieren
 npm install -g github:Maykbiletti/codexlink
-
-# Oder über npm (sobald veröffentlicht)
-npm install -g @blunking/codexlink
 ```
 
 Wenn du ohne das optionale native `/telegram`-Frontend arbeitest, nutzt du die klassische geführte Einrichtung:

@@ -64,7 +64,7 @@ flowchart LR
 
 ## Quick Start: Native `/telegram` Menu (Recommended)
 
-The optional Windows frontend adds a native **`/telegram`** command directly inside the Codex command picker. Because the npm package ships source patches rather than a prebuilt binary, you build the local frontend (`bin/codexlink-tui.exe`) **once** against the pinned upstream Codex release (`rust-v0.172.0`):
+The optional Windows frontend adds a native **`/telegram`** command directly inside the Codex command picker. Because CodexLink ships source patches rather than a prebuilt binary, you build the local frontend (`bin/codexlink-tui.exe`) **once** against the pinned upstream Codex release (`rust-v0.172.0`):
 
 ### 1. Build the local frontend (once)
 
@@ -87,7 +87,7 @@ node --test tests/telegram-menu.test.mjs tests/telegram-delivery.test.mjs
 node bin/blun-codex.js
 ```
 
-> **Installed via npm/GitHub globally?** Use the built-in wrapper instead of calling the script directly:
+> **Installed globally from GitHub?** Use the built-in wrapper instead of calling the script directly:
 > ```powershell
 > codexlink build-telegram ..\codex-0172 --check-only
 > codexlink build-telegram ..\codex-0172
@@ -166,12 +166,6 @@ From GitHub:
 
 ```powershell
 npm install -g github:Maykbiletti/codexlink
-```
-
-From npm (once published):
-
-```powershell
-npm install -g @blunking/codexlink
 ```
 
 Local development:
