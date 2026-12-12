@@ -87,6 +87,12 @@ app server before relaying. If a local input and a Telegram message land in
 the same turn, the answer stays local. A temporary lookup failure delays
 delivery instead of guessing the destination.
 
+On Windows, the native menu waits for the launcher to bind the active
+profile and thread. It checks that the editor is idle even if no input
+is visible yet. If the console changes before submission, the message
+stays queued. A pending reply can resume in the original thread, not in
+a different thread opened during the restart.
+
 The sender checks the destination again before sending. A connection failure
 before the write can be retried. A missing or mismatched acknowledgement
 after a write is marked unconfirmed rather than automatically resent. Check
