@@ -153,6 +153,7 @@ Profiles configured via `/telegram` (`telegram-menu.json`, `CODEXLINK_MENU=1`) i
 
 Menu-managed profiles verify every reply before sending it back to Telegram:
 
+- **Restart and resume:** The bridge waits for the launcher to identify the active profile and thread and for the editor to become idle. An older interrupted turn cannot block a newer completed turn. If the console changes before submission, the message stays queued. Pending replies wait for their original thread.
 - **Turn-ID & input verification:** Replies are matched by their Codex turn ID (random opaque turn marker, never a chat ID or message text) and cross-checked against the original input ID on the local app server.
 - **No mixed-turn leaks:** Pressing `Enter` locally while a Telegram turn is running queues the local draft for a separate turn; if local and Telegram inputs ever share a turn, the answer stays local. A temporary lookup failure waits instead of guessing the destination.
 - **No blind resends:** The sender re-checks chat authorization right before writing. Connection errors before sending can retry, while a missing or mismatched Telegram receipt after a write is marked `unconfirmed` instead of blindly resending (check the target chat before manually repeating, and inspect counts with `codexlink telegram-doctor`). Removing a chat blocks delivery immediately; switching profiles never transfers pending messages.

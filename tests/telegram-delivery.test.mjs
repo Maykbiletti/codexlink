@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,7 +22,7 @@ function lab(t) {
   Object.assign(process.env, {
     USERPROFILE: root, HOME: root, CODEX_HOME: root, CODEXLINK_MENU: "1",
     BLUN_TELEGRAM_BOT_TOKEN: "123:fixture", BLUN_TELEGRAM_PRIVATE_REPLY_MODE: "auto",
-    BLUN_TELEGRAM_APP_SERVER_WS_URL: "ws://localhost.invalid",
+    BLUN_TELEGRAM_APP_SERVER_WS_URL: "ws://127.0.0.1:19012",
     BLUN_TELEGRAM_PROGRESS_RELAY_MODE: "off"
   });
   const sent = [], turns = [], failures = [], connections = [];
@@ -40,7 +40,15 @@ function lab(t) {
         items: [{ type: "userMessage", clientId: turn.clientUserMessageId }]
       })) } };
     }
-    return { result: { thread: { path: session }, data: history.busy ? [{ id: "editor", status: "inProgress" }] : [] } };
+    if (method === "thread/read") {
+      history.onRead?.();
+      return { result: { thread: { path: session, id: params.threadId, status: { type: history.status ?? "idle" } } } };
+    }
+    if (method === "thread/turns/list" && history.stale) {
+      const recent = [{ id: "latest", status: "completed" }, { id: "old", status: "inProgress" }];
+      return { result: { data: recent.slice(0, params.limit) } };
+    }
+    return { result: { data: history.busy ? [{ id: "editor", status: "inProgress" }] : [] } };
   });
   t.mock.method(globalThis, "fetch", async () => { throw Error("unexpected network call"); });
   t.mock.method(https, "request", (opts, callback) => {
@@ -85,11 +93,19 @@ function lab(t) {
     });
     const config = loadConfig();
     assert.equal(config.paths.root, dir);
+    assert.equal(config.paths.runtimeDir, join(root, ".codex", "runtimes", name));
+    mkdirSync(config.paths.runtimeDir, { recursive: true });
+    const runtime = fields => writeFileSync(config.paths.currentRuntimeFile, JSON.stringify({
+      profile: name, thread_id: name, ws_url: config.appServerWsUrl, started_at: "2026-01-01T00:00:00Z",
+      app_server_pid: process.pid, frontend_host_pid: process.pid, ...fields
+    }));
+    runtime({});
     assert.deepEqual(config.allowedChatIds, [chatId, groupId].filter(Boolean));
     const queue = [{ chatId, userId: chatId, messageId: "61", chatType: "private", user: "fixture",
       status: "queued", relevance: "direct", text: "Which test is running?", ts: new Date().toISOString() }];
     writeFileSync(config.paths.stateFile, JSON.stringify({ ...defaultState(), queue }));
     return {
+      runtime,
       save: value => writeFileSync(config.paths.stateFile, JSON.stringify(value)),
       revoke: () => writeFileSync(join(dir, "telegram-menu.json"), "{}"),
       state: () => JSON.parse(readFileSync(config.paths.stateFile, "utf8")),
@@ -100,6 +116,59 @@ function lab(t) {
   }
   return { profile, turns, sent, failures, connections, history };
 }
+
+test("an active thread with no visible input keeps its message through restart", async t => {
+  const { profile, turns, history } = lab(t);
+  const { state, save } = profile("one", "321");
+  history.status = "active";
+  await injectNext("one", { auto: true });
+  assert.equal(turns.length, 0);
+  const data = state();
+  assert.equal(data.queue[0].status, "queued");
+  data.queue[0].retryAfterAt = null;
+  save(data);
+  history.status = "idle";
+  await injectNext("one", { auto: true });
+  assert.equal(turns.length, 1);
+});
+
+for (const change of [{profile:"two"}, {thread_id:"two"}, {ws_url:"ws://127.0.0.1:19013"},
+  {app_server_pid:0}, {started_at:"2026-01-02T00:00:00Z"}]) {
+  test("a runtime change before submit defers: " + Object.keys(change)[0], async t => {
+    const { profile, history, turns } = lab(t);
+    const { state, runtime } = profile("one", "321");
+    history.onRead = () => runtime(change);
+    await injectNext("one", { auto: true });
+    assert.equal(turns.length, 0);
+    assert.equal(state().queue[0].status, "queued");
+  });
+}
+
+test("a stale active record behind a completed turn does not block a resumed idle editor", async t => {
+  const { profile, history, turns } = lab(t);
+  profile("one", "321");
+  history.stale = true;
+  assert.equal((await injectNext("", { auto: true })).status, "delivered");
+  assert.equal(turns.length, 1);
+});
+
+test("a replacement console during TLS cannot receive or redirect the old reply", async t => {
+  const { profile, failures, sent } = lab(t);
+  const { runtime, add, state, save } = profile("one", "321");
+  await injectNext("one", { auto: true });
+  add({ type: "task_complete", turn_id: "turn-1", last_agent_message: "private" });
+  failures.push(() => runtime({thread_id:"two"}));
+  assert.equal((await relayRepliesOnce()).delivered, 0);
+  assert.equal(sent.length, 0);
+  const data = state();
+  assert.ok(data.pendingReplies[0].retryAfterAt);
+  data.pendingReplies[0].retryAfterAt = null;
+  save(data);
+  assert.equal((await relayRepliesOnce()).delivered, 0);
+  runtime({started_at:"2026-01-03T00:00:00Z"});
+  assert.equal((await relayRepliesOnce()).delivered, 1);
+  assert.equal(sent.length, 1);
+});
 
 test("a busy editor keeps the Telegram request queued", async t => {
   const { profile, history, turns } = lab(t);
