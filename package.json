@@ -1,6 +1,6 @@
 {
   "name": "@blunking/codexlink",
-  "version": "0.1.48",
+  "version": "0.1.49",
   "description": "BLUN CLI launcher with Telegram channel support for one visible session.",
   "license": "MIT",
   "private": false,
@@ -17,6 +17,8 @@
     "profiles/default.json",
     "telegram-plugin/",
     "README.md",
+    "README.de.md",
+    "docs/assets/codexlink-hero.jpg",
     "LICENSE",
     "blun-codex.cmd",
     "blun-codex.ps1",
