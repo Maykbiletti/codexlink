@@ -1,6 +1,6 @@
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
-import { getActiveTurnIdOverWs, listLoadedThreadsOverWs, readThreadOverWs } from "./app-server-client.js";
+import { getActiveTurnIdOverWs, listLoadedThreadsOverWs, readThreadOverWs, telegramTurnOrigin } from "./app-server-client.js";
 import { loadConfig } from "./env.js";
 import { replySignals } from "./reply-signals.js";
 import { injectIntoThread, isAddressOnlyPing } from "./codex.js";
@@ -4044,6 +4044,7 @@ export async function injectNext(threadId, options = {}) {
       appendLog(config.paths.activityFile, `REPLY_SKIP_CONTINUE thread=${resolvedThreadId} turn=${next.turnId || "-"} message=${next.messageId} chat=${next.chatId}`);
     } else {
       const pendingReply = buildPendingReplyEntry(next, resolvedThreadId, next.turnId, sessionPath, sessionOffset);
+      if (config.menuManaged) pendingReply.clientUserMessageId = result.clientUserMessageId;
       if (looksLikeBotSender(next) && shouldReplyToTeamBotSender(config, next)) {
         pendingReply.trustedTeamBotReply = true;
       }
@@ -4169,7 +4170,23 @@ export async function relayRepliesOnce() {
       continue;
     }
 
-    if (progressRelayMode === "commentary" && !entry.progressSentAt) {
+    const maySendProgress = progressRelayMode === "commentary" && commentaries.length > 0 &&
+      (!entry.progressSentAt || commentaries.some(item => shouldSendProgressUpgrade(entry, item)));
+    const maySendFallback = progressRelayMode !== "off" && !entry.progressSentAt &&
+      shouldSendFallbackProgress(config, entry, entry.sessionPath);
+    if ((config.menuManaged || entry.clientUserMessageId) &&
+        (signals.final || signals.complete?.message || maySendProgress || maySendFallback)) {
+      const origin = await telegramTurnOrigin(config.appServerWsUrl, entry);
+      if (origin === "wait") continue;
+      if (origin !== "verified") {
+        entry.status = "error";
+        entry.deliveryError = "ambiguous_origin";
+        appendLog(config.paths.activityFile, "REPLY_AMBIGUOUS_ORIGIN");
+        continue;
+      }
+    }
+
+    if (maySendProgress && !entry.progressSentAt) {
       const progress = commentaries.find((item) => {
         const key = `${item.timestamp}|${item.message}`;
         return item.timestamp >= entry.createdAt && !usedProgressKeys.has(key);
@@ -4196,7 +4213,7 @@ export async function relayRepliesOnce() {
       }
     }
 
-    if (progressRelayMode !== "off" && !entry.progressSentAt && shouldSendFallbackProgress(config, entry, entry.sessionPath)) {
+    if (maySendFallback && !entry.progressSentAt) {
       const fallbackText = buildProgressFallbackText(entry);
       const outboundProgress = await sendOutboundChunks(config, state, {
         pending: entry,

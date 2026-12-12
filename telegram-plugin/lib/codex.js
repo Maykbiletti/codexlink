@@ -505,6 +505,7 @@ export async function injectIntoThread(config, message, threadId) {
   if (config.appServerWsUrl) {
     const result = await startQueuedTextTurnOverWs({
       wsUrl: config.appServerWsUrl,
+      requireIdle: config.menuManaged,
       threadId,
       text: turnInput.prompt,
       input: turnInput.input,
@@ -519,6 +520,7 @@ export async function injectIntoThread(config, message, threadId) {
       return {
         ok: true,
         busy: result.busy,
+        clientUserMessageId: result.clientUserMessageId,
         turnId: result.turnId || "",
         code: 0,
         signal: null,

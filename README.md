@@ -82,6 +82,10 @@ The bridge routes an automatic reply by its Codex turn ID, not by the time
 of the next answer in the transcript. With the patched frontend, pressing
 Enter during an identified Telegram turn queues the local draft for a
 separate turn. The turn marker contains a random ID, not a chat ID or text.
+For menu profiles the bridge checks the original input ID against the local
+app server before relaying. If a local input and a Telegram message land in
+the same turn, the answer stays local. A temporary lookup failure delays
+delivery instead of guessing the destination.
 
 The sender checks the destination again before sending. A connection failure
 before the write can be retried. A missing or mismatched acknowledgement

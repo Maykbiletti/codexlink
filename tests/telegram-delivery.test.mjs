@@ -26,13 +26,21 @@ function lab(t) {
     BLUN_TELEGRAM_PROGRESS_RELAY_MODE: "off"
   });
   const sent = [], turns = [], failures = [], connections = [];
+  const history = { busy: false, pages: [] };
   let session;
   t.mock.method(AppServerClient.prototype, "request", async (method, params) => {
     if (method === "turn/start") {
       turns.push(params);
       return { result: { turn: { id: "turn-" + turns.length } } };
     }
-    return { result: { thread: { path: session }, data: [] } };
+    if (method === "thread/turns/list" && params.itemsView === "full") {
+      if (history.pages.length) return history.pages.shift()(params);
+      return { result: { data: turns.map((turn, i) => ({
+        id: "turn-" + (i + 1), itemsView: "full", status: "completed",
+        items: [{ type: "userMessage", clientId: turn.clientUserMessageId }]
+      })) } };
+    }
+    return { result: { thread: { path: session }, data: history.busy ? [{ id: "editor", status: "inProgress" }] : [] } };
   });
   t.mock.method(globalThis, "fetch", async () => { throw Error("unexpected network call"); });
   t.mock.method(https, "request", (opts, callback) => {
@@ -90,8 +98,53 @@ function lab(t) {
       }) + "\n")
     };
   }
-  return { profile, turns, sent, failures, connections };
+  return { profile, turns, sent, failures, connections, history };
 }
+
+test("a busy editor keeps the Telegram request queued", async t => {
+  const { profile, history, turns } = lab(t);
+  const { state } = profile("one", "321");
+  history.busy = true;
+  await injectNext("one", { auto: true });
+  assert.equal(turns.length, 0);
+  assert.equal(state().queue[0].status, "queued");
+});
+
+for (const mixed of [true, false]) {
+  test("a matching turn with " + (mixed ? "mixed inputs" : "another input ID") + " stays local", async t => {
+    const { profile, turns, sent, history } = lab(t);
+    const { state, add } = profile("one", "321");
+    await injectNext("one", { auto: true });
+    const items = [{ type: "userMessage", clientId: "editor" }];
+    if (mixed) items.unshift({ type: "userMessage", clientId: turns[0].clientUserMessageId });
+    history.pages.push(() => ({ result: { data: [{ id: "turn-1", itemsView: "full", items }] } }));
+    add({ type: "task_complete", turn_id: "turn-1", last_agent_message: "private editor" });
+    await relayRepliesOnce();
+    assert.equal(state().pendingReplies[0].deliveryError, "ambiguous_origin");
+    await relayRepliesOnce();
+    assert.equal(sent.length, 0);
+  });
+}
+
+test("a failed lookup waits, then follows the cursor to verify the original input", async t => {
+  const { profile, history, sent, turns } = lab(t);
+  const { add } = profile("one", "321");
+  await injectNext("one", { auto: true });
+  add({ type: "task_complete", turn_id: "turn-1", last_agent_message: "answer" });
+  history.pages.push(
+    () => { throw Error("offline"); },
+    () => ({ result: { data: [], nextCursor: "older" } }),
+    params => {
+      assert.equal(params.cursor, "older");
+      return { result: { data: [{ id: "turn-1", itemsView: "full",
+        items: [{ type: "userMessage", clientId: turns[0].clientUserMessageId }] }] } };
+    }
+  );
+  assert.equal((await relayRepliesOnce()).delivered, 0);
+  assert.equal(sent.length, 0);
+  assert.equal((await relayRepliesOnce()).delivered, 1);
+  assert.equal(sent.length, 1);
+});
 
 test("two pending turns in one DM both get their own answer, even out of order", async t => {
   const { profile, sent } = lab(t);
