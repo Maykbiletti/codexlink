@@ -179,6 +179,7 @@ export class AppServerClient {
 
   async request(method, params, options = {}) {
     await this.connect();
+    if (options.current && !options.current()) throw makeError("Console changed before submit.", { busy: true });
     const id = String(this.nextId++);
     const payload = {
       jsonrpc: "2.0",
@@ -294,6 +295,7 @@ export async function getActiveTurnIdOverWs(options) {
     const response = await client.request("thread/turns/list", {
       threadId: options.threadId,
       limit: options.limit || 8,
+      sortDirection: "desc",
       itemsView: "notLoaded"
     }, { timeoutMs: Math.min(options.timeoutMs || 10000, 5000) });
     return {
@@ -354,18 +356,30 @@ export async function startQueuedTextTurnOverWs(options) {
     try {
       const turnsResponse = await client.request("thread/turns/list", {
         threadId: options.threadId,
-        limit: 8,
+        // An older interrupted turn may still be marked active after resume.
+        limit: options.requireIdle ? 1 : 8,
+        sortDirection: "desc",
         itemsView: "notLoaded"
       }, { timeoutMs: Math.min(options.timeoutMs || 20000, 5000) });
       if (options.requireIdle && !Array.isArray(turnsResponse?.result?.data)) {
         return { ok: false, busy: true };
       }
       activeTurnId = extractActiveTurnId(turnsResponse);
+      if (options.requireIdle) {
+        if (activeTurnId || !options.current?.()) return { ok: false, busy: true };
+        const { result } = await client.request("thread/read", {
+          threadId: options.threadId, includeTurns: false
+        }, { timeoutMs: 5000 });
+        const thread = result?.thread;
+        if (thread?.id !== options.threadId || thread.status?.type !== "idle" ||
+            thread.parentThreadId || thread.source?.subAgent || !options.current()) {
+          return { ok: false, busy: true };
+        }
+      }
     } catch (error) {
       if (options.requireIdle) return { ok: false, busy: true, error };
       activeTurnId = "";
     }
-    if (options.requireIdle && activeTurnId) return { ok: false, busy: true };
 
     const clientUserMessageId = "codexlink-telegram:" + randomUUID();
     const response = await client.request("turn/start", {
@@ -379,7 +393,7 @@ export async function startQueuedTextTurnOverWs(options) {
         source: "telegram",
         delivery: "runtime_turn_queue"
       }
-    }, { timeoutMs: options.timeoutMs || 20000 });
+    }, { timeoutMs: options.timeoutMs || 20000, current: options.current });
 
     return {
       ok: true,
@@ -393,7 +407,7 @@ export async function startQueuedTextTurnOverWs(options) {
     };
   } catch (error) {
     const details = `${error?.message || error}`.toLowerCase();
-    const busy = details.includes("active turn")
+    const busy = error?.busy === true || details.includes("active turn")
       || details.includes("cannot accept")
       || details.includes("already running")
       || details.includes("busy");

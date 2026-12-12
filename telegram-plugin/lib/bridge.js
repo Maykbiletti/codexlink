@@ -2810,6 +2810,27 @@ function getRuntimeOwner(config) {
   };
 }
 
+// Menu workers can outlive their frontend. Bind each attempt to the launcher
+// snapshot, not to the socket address inherited when the worker started.
+function menuConsole(config) {
+  const { runtime, frontendAlive } = getRuntimeOwner(config) || {};
+  if (!frontendAlive || runtime.profile !== config.agentName ||
+      typeof runtime.thread_id !== "string" || !runtime.thread_id.trim() ||
+      !/^ws:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(runtime.ws_url) ||
+      runtime.ws_url !== config.appServerWsUrl || !Number.isSafeInteger(runtime.app_server_pid) ||
+      !isPidAlive(runtime.app_server_pid) || !parseRuntimeStartedAtMs(runtime)) return null;
+  return {
+    threadId: runtime.thread_id,
+    current(threadId) {
+      if (threadId !== runtime.thread_id) return false;
+      const live = getRuntimeOwner(config);
+      return Boolean(live?.frontendAlive && isPidAlive(runtime.app_server_pid) &&
+        ["profile", "thread_id", "ws_url", "app_server_pid", "frontend_host_pid", "started_at"]
+          .every(key => live.runtime[key] === runtime[key]));
+    }
+  };
+}
+
 function normalizeThreadTimestampMs(value) {
   const numeric = Number(value);
   if (!Number.isFinite(numeric) || numeric <= 0) {
@@ -3128,6 +3149,9 @@ async function sendOutboundChunks(config, state, options) {
     const chunk = chunks[index];
     const current = () => {
       if (!config.menuManaged) return true;
+      if (options.pending && !config.menuConsole?.current(options.pending.threadId)) {
+        throw Object.assign(new Error("Console changed before delivery."), { delivery: "not_sent" });
+      }
       const live = loadConfig();
       return live.menuManaged && live.botToken === config.botToken && live.allowedChatIds.includes(chatId);
     };
@@ -3460,6 +3484,7 @@ async function resolveRuntimeActiveTurnId(config, threadId) {
     const result = await getActiveTurnIdOverWs({
       wsUrl,
       threadId: resolvedThreadId,
+      limit: config.menuManaged ? 1 : 8,
       timeoutMs: Math.min(Number(config.resumeTimeoutMs || 10000) || 10000, 5000)
     });
     return result?.ok ? String(result.activeTurnId || "").trim() : "";
@@ -3830,13 +3855,19 @@ export async function injectNext(threadId, options = {}) {
   }
 
   const explicitThreadId = String(threadId || "").trim();
+  if (config.menuManaged) {
+    config.menuConsole = menuConsole(config);
+    if (!config.menuConsole || (explicitThreadId && explicitThreadId !== config.menuConsole.threadId)) {
+      return { ok: false, status: "deferred", reason: "console_unavailable" };
+    }
+  }
   const preferredThreadId = (
     threadId
     || (useAppServer ? config.currentThreadId : state.currentThreadId)
     || (useAppServer ? state.currentThreadId : config.currentThreadId)
     || ""
   ).trim();
-  let resolvedThreadId = await resolveActiveThreadId(config, state, preferredThreadId, {
+  let resolvedThreadId = config.menuConsole?.threadId ?? await resolveActiveThreadId(config, state, preferredThreadId, {
     forcePreferred: Boolean(explicitThreadId || config.currentThreadId)
   });
   if (!resolvedThreadId) {
@@ -3968,7 +3999,7 @@ export async function injectNext(threadId, options = {}) {
   appendLog(config.paths.activityFile, `INJECT_START thread=${resolvedThreadId} message=${next.messageId}`);
   let result = await injectIntoThread(config, next, resolvedThreadId);
   const injectErrorText = `${result.responseText || ""}\n${result.stderr || ""}`;
-  if (useAppServer && !result.ok && /thread\s+not\s+found/i.test(injectErrorText)) {
+  if (!config.menuManaged && useAppServer && !result.ok && /thread\s+not\s+found/i.test(injectErrorText)) {
     appendLog(config.paths.activityFile, `INJECT_THREAD_NOT_FOUND_RETRY old_thread=${resolvedThreadId} message=${next.messageId}`);
     const retryThreadId = await resolveActiveThreadId(config, state, "", {
       forcePreferred: false
@@ -4079,6 +4110,7 @@ export async function injectNext(threadId, options = {}) {
 
 export async function relayRepliesOnce() {
   const config = loadConfig();
+  if (config.menuManaged) config.menuConsole = menuConsole(config);
   scheduleMnemoOutboundRetryDrain(config);
   const state = loadState(config);
   const parkedAmbient = parkExpiredAmbientQueueEntriesInPlace(config, state.queue || []);
@@ -4116,6 +4148,7 @@ export async function relayRepliesOnce() {
 
   for (const entry of pendingReplies) {
     if (!isQueueRetryReady(entry)) continue;
+    if (config.menuManaged && !config.menuConsole?.current(entry.threadId)) continue;
     if (!entry.turnId) {
       entry.status = "error";
       entry.deliveryError = "missing_turn";
