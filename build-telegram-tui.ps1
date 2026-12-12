@@ -22,12 +22,16 @@ if ($LASTEXITCODE) { throw 'Could not apply Telegram patch.' }
 Push-Location (Join-Path $build 'codex-rs')
 try {
     $out = Join-Path $build 'target'
-    $test = cargo +1.99.1 test --target-dir $out --locked -p codex-tui --lib telegram_menu_
+    $test = cargo +1.99.1 test --target-dir $out --locked -p codex-tui --lib telegram_
     $rc = $LASTEXITCODE
     $test | Write-Host
     if ($rc -or !($test -match 'telegram_menu_stays_local_and_escape_cancels \.\.\. ok') -or
         !($test -match 'telegram_menu_tui_preference \.\.\. ok') -or
-        !($test -match 'telegram_menu_language_and_hints \.\.\. ok')) { throw 'Telegram menu test failed or was skipped.' }
+        !($test -match 'telegram_menu_language_and_hints \.\.\. ok') -or
+        !($test -match 'telegram_turn_keeps_local_enter_in_the_followup_queue \.\.\. ok') -or
+        !($test -match 'telegram_turn_restored_only_from_native_id_and_cleared_on_completion \.\.\. ok')) {
+        throw 'Telegram menu or turn isolation test failed or was skipped.'
+    }
     cargo +1.99.1 build --target-dir $out --locked --release -p codex-cli --bin codex
     if ($LASTEXITCODE) { throw 'Native build failed.' }
     $binary = Join-Path $out 'release\codex.exe'

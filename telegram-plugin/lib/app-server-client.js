@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 function normalizeWsUrl(rawUrl) {
   const value = String(rawUrl || "").trim();
   if (!value) {
@@ -332,6 +334,7 @@ export async function startQueuedTextTurnOverWs(options) {
     const response = await client.request("turn/start", {
       threadId: options.threadId,
       input,
+      clientUserMessageId: "codexlink-telegram:" + randomUUID(),
       model: options.model || null,
       effort: options.effort || null,
       personality: options.personality || null,

@@ -492,6 +492,9 @@ if ($status.last_outbound) {
 
 Add-Check -List $checks -Name "queue" -Status $(if (([int]$status.queue_depth -eq 0) -and ([int]$status.injecting_depth -eq 0) -and ([int]$status.pending_reply_depth -eq 0)) { "ok" } else { "warn" }) -Detail ("queued=" + $status.queue_depth + " observe=" + $status.observe_queue_depth + " ambient=" + $status.ambient_queue_depth + " parked=" + $status.parked_queue_depth + " submitted=" + $status.submitted_depth + " injecting=" + $status.injecting_depth + " oldest_injecting_ms=" + $status.oldest_injecting_age_ms + " pending_replies=" + $status.pending_reply_depth + " expired_pending_replies=" + $status.expired_pending_reply_depth)
 
+$deliveryWarning = ([int]$status.unconfirmed_reply_count -gt 0) -or ([int]$status.failed_reply_count -gt 0)
+Add-Check -List $checks -Name "reply_history" -Status $(if ($deliveryWarning) { "warn" } else { "ok" }) -Detail ("unconfirmed=" + $status.unconfirmed_reply_count + " failed=" + $status.failed_reply_count)
+
 $result = [ordered]@{
   profile = $status.profile
   overall = Get-OverallStatus -Checks $checks

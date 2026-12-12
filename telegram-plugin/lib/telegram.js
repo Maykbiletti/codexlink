@@ -1,3 +1,5 @@
+import https from "node:https";
+
 function requireToken(config) {
   if (!config.botToken) {
     throw new Error(`BLUN_TELEGRAM_BOT_TOKEN is missing in ${config.paths.envFile}`);
@@ -59,14 +61,86 @@ export async function downloadFileBuffer(config, filePath) {
   return Buffer.from(await response.arrayBuffer());
 }
 
-export async function sendMessage(config, { chatId, text, replyToMessageId, telegramThreadId }) {
-  return telegramRequest(config, "sendMessage", {
+// Do not reuse a polling socket for a non-idempotent write. Once the payload
+// has been submitted, a lost response does not imply a failed delivery.
+function postReply(config, body, current) {
+  const payload = Buffer.from(JSON.stringify(body));
+  return new Promise((resolve, reject) => {
+    let submitted = false;
+    let settled = false;
+    function fail(kind = submitted ? "unknown" : "not_sent", retryAfter) {
+      if (settled) return;
+      settled = true;
+      reject(Object.assign(new Error("Telegram reply: " + kind), { delivery: kind, retryAfter }));
+    }
+    const req = https.request({
+      hostname: "api.telegram.org", path: "/bot" + config.botToken + "/sendMessage",
+      method: "POST", agent: false, signal: AbortSignal.timeout(15000),
+      headers: { "Content-Type": "application/json; charset=utf-8", "Content-Length": payload.length }
+    }, res => {
+      const chunks = [];
+      let size = 0;
+      res.on("error", () => fail());
+      res.once("aborted", () => fail());
+      res.on("data", chunk => {
+        size += chunk.length;
+        if (size > 1024 * 1024) {
+          fail();
+          res.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.once("end", () => {
+        if (settled) return;
+        let json;
+        try { json = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+        catch { return fail(); }
+        if (json?.ok === false && json.error_code === res.statusCode && res.statusCode >= 400 && res.statusCode < 500) {
+          return fail(res.statusCode === 429 ? "rate_limited" : "rejected", json.parameters?.retry_after);
+        }
+        const result = json?.result;
+        if (res.statusCode !== 200 || json?.ok !== true ||
+            !Number.isSafeInteger(result?.message_id) || result.message_id <= 0 ||
+            String(result.chat?.id) !== String(body.chat_id)) return fail();
+        settled = true;
+        resolve(result);
+      });
+    });
+    req.on("error", () => fail());
+    req.once("close", () => fail());
+    req.once("socket", socket => socket.once("secureConnect", () => {
+      if (settled || req.destroyed) return;
+      try {
+        if (!current()) {
+          fail("revoked");
+          req.destroy();
+          return;
+        }
+        submitted = true;
+        req.end(payload);
+      } catch {
+        fail();
+        req.destroy();
+      }
+    }));
+  });
+}
+
+export async function sendMessage(config, { chatId, text, replyToMessageId, telegramThreadId, current = () => true }) {
+  requireToken(config);
+  const body = {
     chat_id: chatId,
     text,
     disable_web_page_preview: true,
     ...(replyToMessageId ? { reply_to_message_id: Number(replyToMessageId), allow_sending_without_reply: true } : {}),
     ...(telegramThreadId ? { message_thread_id: Number(telegramThreadId) } : {})
-  });
+  };
+  try { return await postReply(config, body, current); }
+  catch (error) {
+    if (error.delivery !== "not_sent") throw error;
+    return postReply(config, body, current);
+  }
 }
 
 export async function sendChatAction(config, { chatId, telegramThreadId, action = "typing" }) {

@@ -36,7 +36,7 @@ and the prerequisites of the pinned upstream Codex release:
 git clone --depth 1 --branch rust-v0.172.0 https://github.com/openai/codex.git ..\codex-0172
 rustup toolchain install 1.99.1 --profile minimal
 npm ci --ignore-scripts
-node --test tests/telegram-menu.test.mjs
+node --test tests/telegram-menu.test.mjs tests/telegram-delivery.test.mjs
 .\build-telegram-tui.ps1 -Source ..\codex-0172 -CheckOnly
 .\build-telegram-tui.ps1 -Source ..\codex-0172
 node bin/blun-codex.js
@@ -75,6 +75,21 @@ when distributing derived binaries.
   Removing a chat does not delete existing transcripts. Menu profiles
   disable team relay and Mnemo sync. Existing legacy token files are not
   migrated automatically. Keep those profiles separate.
+
+### Telegram replies
+
+The bridge routes an automatic reply by its Codex turn ID, not by the time
+of the next answer in the transcript. With the patched frontend, pressing
+Enter during an identified Telegram turn queues the local draft for a
+separate turn. The turn marker contains a random ID, not a chat ID or text.
+
+The sender checks the destination again before sending. A connection failure
+before the write can be retried. A missing or mismatched acknowledgement
+after a write is marked unconfirmed rather than automatically resent. Check
+the destination chat before manually repeating a message. The Telegram
+doctor reports counts of unconfirmed and failed replies in retained history.
+Removing a chat still blocks delivery; changing profiles does not transfer
+pending messages.
 
 ## Install
 
