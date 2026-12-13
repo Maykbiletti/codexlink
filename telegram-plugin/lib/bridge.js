@@ -1,8 +1,8 @@
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { getActiveTurnIdOverWs, listLoadedThreadsOverWs, readThreadOverWs, telegramTurnOrigin } from "./app-server-client.js";
 import { loadConfig } from "./env.js";
-import { replySignals } from "./reply-signals.js";
+import { readPendingSignals, retainPendingScans } from "./reply-history.js";
 import { injectIntoThread, isAddressOnlyPing } from "./codex.js";
 import { downloadFileBuffer, getFileInfo, getUpdates, sendChatAction, sendMessage } from "./telegram.js";
 import { appendJsonl, appendLog, defaultState, loadJson, nowIso, readTail, saveJson } from "./storage.js";
@@ -2623,47 +2623,6 @@ async function maybeSendRuntimeQueueNotice(config, state, entry, result) {
   }
 }
 
-function readJsonlDelta(path, offset, carry = "") {
-  if (!path || !existsSync(path)) {
-    return { nextOffset: 0, carry, items: [] };
-  }
-
-  const fd = openSync(path, "r");
-  try {
-    const stat = fstatSync(fd);
-    const safeOffset = Math.max(0, Math.min(Number(offset || 0), stat.size));
-    const byteLength = Math.max(0, stat.size - safeOffset);
-    let chunk = "";
-    if (byteLength > 0) {
-      const buffer = Buffer.alloc(byteLength);
-      readSync(fd, buffer, 0, byteLength, safeOffset);
-      chunk = buffer.toString("utf8");
-    }
-    const combined = `${carry || ""}${chunk}`;
-    const lines = combined.split(/\r?\n/);
-    const trailingCarry = combined.endsWith("\n") ? "" : (lines.pop() || "");
-    const items = [];
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        continue;
-      }
-      try {
-        items.push(JSON.parse(trimmed));
-      } catch {
-        // Keep moving; malformed partial lines are handled by carry.
-      }
-    }
-    return {
-      nextOffset: stat.size,
-      carry: trailingCarry,
-      items
-    };
-  } finally {
-    closeSync(fd);
-  }
-}
-
 async function resolveThreadSessionPath(config, threadId) {
   if (!threadId) {
     return "";
@@ -3985,14 +3944,12 @@ export async function injectNext(threadId, options = {}) {
     injectStartedAt: next.injectStartedAt,
     retryAfterAt: null
   });
-  let sessionPath = "";
-  let sessionOffset = 0;
-  if (useAppServer) {
+  let sessionPath = "", sessionOffset = 0;
+  async function captureReplyStart() {
     sessionPath = await resolveThreadSessionPath(config, resolvedThreadId);
-    if (sessionPath && existsSync(sessionPath)) {
-      sessionOffset = statSync(sessionPath).size;
-    }
+    sessionOffset = sessionPath && existsSync(sessionPath) ? statSync(sessionPath).size : 0;
   }
+  if (useAppServer) await captureReplyStart();
   if (!useAppServer && !next.historyLoggedAt) {
     const historyEntry = appendHistoryEntry(config, resolvedThreadId, next);
     if (historyEntry) {
@@ -4018,6 +3975,7 @@ export async function injectNext(threadId, options = {}) {
       });
       saveStateForConfig(config, state);
       appendLog(config.paths.activityFile, `INJECT_RETRY_START thread=${resolvedThreadId} message=${next.messageId}`);
+      await captureReplyStart();
       result = await injectIntoThread(config, next, resolvedThreadId);
     } else {
       appendLog(config.paths.activityFile, `INJECT_THREAD_NOT_FOUND_RETRY_SKIPPED thread=${resolvedThreadId} message=${next.messageId}`);
@@ -4143,6 +4101,7 @@ export async function relayRepliesOnce() {
   }
 
   const pendingReplies = (state.pendingReplies || []).filter((entry) => isReplyAwaitingOutcome(entry));
+  retainPendingScans(pendingReplies);
   if (pendingReplies.length === 0) {
     saveStateForConfig(config, state);
     return { ok: true, status: "empty", delivered: 0 };
@@ -4150,7 +4109,6 @@ export async function relayRepliesOnce() {
 
   let delivered = 0;
   const usedProgressKeys = new Set();
-  const sessionSignals = new Map();
 
   for (const entry of pendingReplies) {
     if (!isQueueRetryReady(entry)) continue;
@@ -4176,26 +4134,14 @@ export async function relayRepliesOnce() {
       continue;
     }
 
-    if (!sessionSignals.has(entry.sessionPath)) {
-      const fallbackOffset = pendingReplies
-        .filter((candidate) => candidate.sessionPath === entry.sessionPath)
-        .reduce((lowest, candidate) => Math.min(lowest, Number(candidate.sessionOffset || 0)), Number(entry.sessionOffset || 0));
-      const savedOffset = Number((state.replyOffsets || {})[entry.sessionPath] ?? fallbackOffset);
-      const currentOffset = Math.min(savedOffset, fallbackOffset);
-      const currentCarry = currentOffset === savedOffset ? String((state.replyBuffers || {})[entry.sessionPath] || "") : "";
-      const delta = readJsonlDelta(entry.sessionPath, currentOffset, currentCarry);
-      state.replyOffsets = {
-        ...(state.replyOffsets || {}),
-        [entry.sessionPath]: delta.nextOffset
-      };
-      state.replyBuffers = {
-        ...(state.replyBuffers || {}),
-        [entry.sessionPath]: delta.carry
-      };
-      sessionSignals.set(entry.sessionPath, replySignals(delta.items));
+    let signals;
+    try {
+      signals = await readPendingSignals(entry);
+    } catch {
+      // Keep this turn pending. Never send without its full journal evidence.
+      appendLog(config.paths.activityFile, "REPLY_HISTORY_READ_FAILED");
+      continue;
     }
-
-    const signals = sessionSignals.get(entry.sessionPath).get(entry.turnId);
     if (!signals) continue;
     const commentaries = signals.commentaries;
     const progressRelayMode = entry.progressDeliveryError ? "off" : getProgressRelayMode(config);
@@ -4360,6 +4306,7 @@ export async function relayRepliesOnce() {
   }
 
   state.pendingReplies = reconcilePendingRepliesInPlace(state.pendingReplies || []);
+  retainPendingScans(state.pendingReplies.filter(isReplyAwaitingOutcome));
   saveStateForConfig(config, state);
   return {
     ok: true,

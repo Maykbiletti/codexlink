@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { AppServerClient } from "../telegram-plugin/lib/app-server-client.js";
 import { bridgeStatus, injectNext, relayRepliesOnce } from "../telegram-plugin/lib/bridge.js";
 import { loadConfig } from "../telegram-plugin/lib/env.js";
 import { defaultState } from "../telegram-plugin/lib/storage.js";
+import { readPendingSignals, retainPendingScans } from "../telegram-plugin/lib/reply-history.js";
 
 function lab(t) {
   const saved = { ...process.env };
@@ -110,7 +111,7 @@ function lab(t) {
       status: "queued", relevance: "direct", text: "Which test is running?", ts: new Date().toISOString() }];
     writeFileSync(config.paths.stateFile, JSON.stringify({ ...defaultState(), queue }));
     return {
-      runtime,
+      runtime, session,
       save: value => writeFileSync(config.paths.stateFile, JSON.stringify(value)),
       revoke: () => writeFileSync(join(dir, "telegram-menu.json"), "{}"),
       state: () => JSON.parse(readFileSync(config.paths.stateFile, "utf8")),
@@ -288,6 +289,86 @@ test("a failed lookup waits, then follows the cursor to verify the original inpu
   assert.equal(sent.length, 0);
   assert.equal((await relayRepliesOnce()).delivered, 1);
   assert.equal(sent.length, 1);
+});
+
+test("restart: a cold journal cannot hold a fresh receipt behind an old offset", async t => {
+  const { profile, sent } = lab(t);
+  const { state, save, add, session } = profile("one", "321");
+  const data = state();
+  data.queue.push({ ...data.queue[0], messageId: "62", text: "Second question?" });
+  save(data);
+  await injectNext("one", { auto: true });
+  add({ type: "task_started", turn_id: "turn-1" });
+  add({ type: "agent_message", phase: "final_answer", message: "old" });
+  const padding = JSON.stringify({ type: "padding", text: "x".repeat(8192) }) + "\n";
+  appendFileSync(session, padding.repeat(300));
+  const before = state();
+  before.replyOffsets[session] = 0;
+  save(before);
+  const start = performance.now();
+  await injectNext("one", { auto: true });
+  add({ type: "task_complete", turn_id: "turn-2", last_agent_message: "fresh" });
+  await relayRepliesOnce();
+  const elapsed = performance.now() - start;
+  assert.deepEqual(sent.map(row => [row.reply_to_message_id, row.text]), [[62, "fresh"]]);
+  assert.ok(elapsed < 5000);
+  t.diagnostic("fresh receipt ms: " + Math.round(elapsed));
+  for (let n = 0; n < 100 && sent.length < 2; n++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await relayRepliesOnce();
+  }
+  await relayRepliesOnce();
+  assert.deepEqual(sent.map(row => [row.reply_to_message_id, row.text]), [[62, "fresh"], [61, "old"]]);
+});
+
+test("a late abort wins over a cold final, and truncation invalidates the scan", async t => {
+  const { session } = lab(t).profile("one", "321");
+  const entry = { sessionPath: session, sessionOffset: 0, threadId: "one", turnId: "old" };
+  t.after(() => retainPendingScans([]));
+  const event = data => JSON.stringify({ type: "event_msg", payload: data }) + "\n";
+  writeFileSync(session, event({ type: "task_started", turn_id: "old" }) +
+    (" ".repeat(4095) + "\n").repeat(300) +
+    event({ type: "agent_message", phase: "final_answer", message: "do not send" }));
+  assert.equal(await readPendingSignals(entry), undefined);
+  appendFileSync(session, event({ type: "turn_aborted", reason: "cancelled" }));
+  let signals;
+  for (let n = 0; n < 100 && !signals; n++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    signals = await readPendingSignals(entry);
+  }
+  assert.equal(signals.abort.reason, "cancelled");
+  writeFileSync(session, event({ type: "task_complete", turn_id: "other", last_agent_message: "foreign" }));
+  assert.equal(await readPendingSignals(entry), undefined);
+});
+
+test("a replaced journal never inherits cached signals from its predecessor", async t => {
+  const { session, add } = lab(t).profile("one", "321");
+  t.after(() => retainPendingScans([]));
+  const entry = { sessionPath: session, sessionOffset: 0, threadId: "one", turnId: "old" };
+  add({ type: "task_complete", turn_id: "old", last_agent_message: "previous" });
+  appendFileSync(session, (" ".repeat(4095) + "\n").repeat(300));
+  assert.equal(await readPendingSignals(entry), undefined);
+  let found;
+  for (let n = 0; n < 100 && !found; n++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    found = await readPendingSignals(entry);
+  }
+  assert.equal(found.complete.message, "previous");
+  renameSync(session, session + ".previous");
+  add({ type: "task_complete", turn_id: "new", last_agent_message: "next" });
+  assert.equal(await readPendingSignals(entry), undefined);
+});
+
+test("a partial multibyte row is read from its own turn offset, once complete", async t => {
+  const { session } = lab(t).profile("one", "321");
+  const entry = { sessionPath: session, sessionOffset: 0, threadId: "one", turnId: "fresh" };
+  const row = Buffer.from(JSON.stringify({ type: "event_msg",
+    payload: { type: "task_complete", turn_id: "fresh", last_agent_message: "\u20ac" } }) + "\n");
+  const split = row.indexOf(0xe2) + 1;
+  writeFileSync(session, row.subarray(0, split));
+  assert.equal(await readPendingSignals(entry), undefined);
+  appendFileSync(session, row.subarray(split));
+  assert.equal((await readPendingSignals(entry)).complete.message, "\u20ac");
 });
 
 test("two pending turns in one DM both get their own answer, even out of order", async t => {
