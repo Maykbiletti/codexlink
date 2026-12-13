@@ -316,7 +316,7 @@ export async function getActiveTurnIdOverWs(options) {
 
 // turn/start may steer into a concurrent editor turn. A turn ID alone
 // cannot distinguish that race from a Telegram-only request.
-export async function telegramTurnOrigin(wsUrl, entry) {
+export async function telegramTurnOrigin(wsUrl, entry, receipts = []) {
   if (!entry.clientUserMessageId || !entry.threadId || !entry.turnId) return "ambiguous";
   if (!wsUrl) return "wait";
   const client = new AppServerClient(wsUrl, { timeoutMs: 5000 });
@@ -331,6 +331,14 @@ export async function telegramTurnOrigin(wsUrl, entry) {
         if (turn.itemsView !== "full" || !Array.isArray(turn.items)) return "wait";
         const inputs = turn.items.filter(item => item.type === "userMessage");
         if (!inputs.length) return "wait";
+        if (inputs.length > 1 && turn.status === "completed" && entry.chatType === "private" && !entry.telegramThreadId &&
+            inputs.at(-1).clientId === entry.clientUserMessageId &&
+            !turn.items.some(item => item.type === "functionCallOutput" && item.name === "send_message_to_thread")) {
+          const known = receipts.filter(r => r.threadId === entry.threadId && r.turnId === entry.turnId &&
+            r.chatType === "private" && r.chatId === entry.chatId && !r.telegramThreadId && !r.senderIsBot);
+          const ids = new Set(known.map(r => r.clientUserMessageId).filter(Boolean));
+          if (inputs.every(input => ids.delete(input.clientId))) return "verified";
+        }
         return inputs.length === 1 && inputs[0].clientId === entry.clientUserMessageId
           ? "verified" : "ambiguous";
       }
@@ -366,12 +374,12 @@ export async function startQueuedTextTurnOverWs(options) {
       }
       activeTurnId = extractActiveTurnId(turnsResponse);
       if (options.requireIdle) {
-        if (activeTurnId || !options.current?.()) return { ok: false, busy: true };
+        if ((activeTurnId && !options.steerActiveTurn) || !options.current?.()) return { ok: false, busy: true };
         const { result } = await client.request("thread/read", {
           threadId: options.threadId, includeTurns: false
         }, { timeoutMs: 5000 });
         const thread = result?.thread;
-        if (thread?.id !== options.threadId || thread.status?.type !== "idle" ||
+        if (thread?.id !== options.threadId || thread.status?.type !== (activeTurnId ? "active" : "idle") ||
             thread.parentThreadId || thread.source?.subAgent || !options.current()) {
           return { ok: false, busy: true };
         }
@@ -382,6 +390,20 @@ export async function startQueuedTextTurnOverWs(options) {
     }
 
     const clientUserMessageId = "codexlink-telegram:" + randomUUID();
+    if (options.requireIdle && activeTurnId && options.steerActiveTurn) {
+      try {
+        const response = await client.request("turn/steer", {
+          threadId: options.threadId, expectedTurnId: activeTurnId, clientUserMessageId, input
+        }, { timeoutMs: options.timeoutMs || 20000, current: options.current });
+        if (response?.result?.turnId !== activeTurnId) {
+          return { ok: false, busy: false, error: makeError("Unconfirmed steering receipt.") };
+        }
+        return { ok: true, busy: false, steered: true, clientUserMessageId, turnId: activeTurnId, response };
+      } catch (error) {
+        // A transport timeout may follow acceptance. Do not retry an uncertain input.
+        return { ok: false, busy: error?.busy === true, error };
+      }
+    }
     const response = await client.request("turn/start", {
       threadId: options.threadId,
       input,

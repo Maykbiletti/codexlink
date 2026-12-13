@@ -499,13 +499,14 @@ async function runMnemoRuntimeSyncForPrompt(config, message, threadId) {
   }
 }
 
-export async function injectIntoThread(config, message, threadId) {
+export async function injectIntoThread(config, message, threadId, { steerActiveTurn = false } = {}) {
   const promptMessage = Object.assign({}, message, { mnemoContextBlock: "" });
   const turnInput = buildTurnInput(config, promptMessage);
   if (config.appServerWsUrl) {
     const result = await startQueuedTextTurnOverWs({
       wsUrl: config.appServerWsUrl,
       requireIdle: config.menuManaged,
+      steerActiveTurn,
       current: config.menuManaged ? () => config.menuConsole?.current(threadId) === true : undefined,
       threadId,
       text: turnInput.prompt,

@@ -227,6 +227,8 @@ blun-codex telegram-doctor
 Telegram delivery is **serial (`deferred`) by default**:
 
 - Inbound messages land in a local queue first (`.codex/channels/telegram-<profile>/`).
+- **Optional active steering (native menu profiles):** Set `BLUN_TELEGRAM_STEER_SENDER_IDS` in the launch environment to a comma-separated list of trusted numeric Telegram user or bot IDs. Leave it unset to keep the default queue. These senders can redirect ongoing work in the linked console, including work started locally. Enable this only for people and bots you trust with that authority. Existing chat and mention checks still apply. Remove the setting and restart the bridge to turn it off.
+- Steering targets the current turn by ID. A missing or mismatched receipt is not retried automatically. A completed turn containing only verified messages from one private chat can answer its last message once. If a local input, another chat or a group shares the turn, the answer stays in the console.
 - Active foreground runs are **not** interrupted; direct messages wait until the visible session is quiet.
 - Pending messages stay visible in the window title and via `codexlink telegram-status`.
 - Escalation-style messages can jump the queue when needed.
