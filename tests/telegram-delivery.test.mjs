@@ -27,8 +27,13 @@ function lab(t) {
   });
   const sent = [], turns = [], failures = [], connections = [];
   const history = { busy: false, pages: [] };
+  history.steers = [];
   let session;
   t.mock.method(AppServerClient.prototype, "request", async (method, params) => {
+    if (method === "turn/steer") {
+      history.steers.push(params);
+      return { result: { turnId: history.receipt ?? params.expectedTurnId } };
+    }
     if (method === "turn/start") {
       turns.push(params);
       return { result: { turn: { id: "turn-" + turns.length } } };
@@ -168,6 +173,76 @@ test("a replacement console during TLS cannot receive or redirect the old reply"
   runtime({started_at:"2026-01-03T00:00:00Z"});
   assert.equal((await relayRepliesOnce()).delivered, 1);
   assert.equal(sent.length, 1);
+});
+
+for (const sender of ["321", "999"]) {
+  test("active delivery is limited to configured sender IDs: " + sender, async t => {
+    const { profile, history, turns } = lab(t);
+    process.env.BLUN_TELEGRAM_STEER_SENDER_IDS = sender;
+    const { state } = profile("one", "321");
+    history.busy = true;
+    history.status = "active";
+    await injectNext("one", { auto: true });
+    assert.equal(turns.length, 0);
+    assert.equal(history.steers.length, sender === "321" ? 1 : 0);
+    if (sender === "321") {
+      assert.equal(history.steers[0].expectedTurnId, "editor");
+      assert.equal(state().pendingReplies[0].clientUserMessageId, history.steers[0].clientUserMessageId);
+    }
+  });
+}
+
+test("wrong steering receipt cannot start a second turn or bind a reply", async t => {
+  const { profile, history, turns } = lab(t);
+  process.env.BLUN_TELEGRAM_STEER_SENDER_IDS = "321";
+  const { state } = profile("one", "321");
+  Object.assign(history, { busy: true, status: "active", receipt: "different" });
+  await injectNext("one", { auto: true });
+  await injectNext("one", { auto: true });
+  assert.equal(history.steers.length, 1);
+  assert.equal(turns.length, 0);
+  assert.equal(state().pendingReplies.length, 0);
+});
+
+test("two verified corrections keep both receipts and reply once to the last DM", async t => {
+  const { profile, history, sent } = lab(t);
+  process.env.BLUN_TELEGRAM_STEER_SENDER_IDS = "321";
+  const { state, save, add } = profile("one", "321");
+  const data = state();
+  data.queue.push({ ...data.queue[0], messageId: "62", text: "correction" });
+  save(data);
+  Object.assign(history, { busy: true, status: "active" });
+  await injectNext("one", { auto: true });
+  await injectNext("one", { auto: true });
+  assert.equal(history.steers.length, 2);
+  assert.equal(state().pendingReplies.length, 2);
+  const items = history.steers.map(p => ({ type: "userMessage", clientId: p.clientUserMessageId }));
+  const page = () => ({ result: { data: [{ id: "editor", itemsView: "full", status: "completed", items }] } });
+  history.pages.push(page, page);
+  add({ type: "task_complete", turn_id: "editor", last_agent_message: "done" });
+  await relayRepliesOnce();
+  await relayRepliesOnce();
+  assert.deepEqual(sent.map(row => row.reply_to_message_id), [62]);
+});
+
+test("an explicitly enabled group bot can steer but cannot receive a mixed DM", async t => {
+  const { profile, history, sent } = lab(t);
+  process.env.BLUN_TELEGRAM_STEER_SENDER_IDS = "321,456";
+  const { state, save, add } = profile("one", "321", "-65");
+  const data = state();
+  data.queue.push({ ...data.queue[0], chatId: "-65", chatType: "supergroup", senderIsBot: true,
+    userId: "456", messageId: "62", text: "@SampleBot change task?" });
+  save(data);
+  Object.assign(history, { busy: true, status: "active" });
+  await injectNext("one", { auto: true });
+  await injectNext("one", { auto: true });
+  assert.equal(history.steers.length, 2);
+  const items = history.steers.map(p => ({ type: "userMessage", clientId: p.clientUserMessageId }));
+  const page = () => ({ result: { data: [{ id: "editor", itemsView: "full", status: "completed", items }] } });
+  history.pages.push(page, page);
+  add({ type: "task_complete", turn_id: "editor", last_agent_message: "private" });
+  await relayRepliesOnce();
+  assert.equal(sent.length, 0);
 });
 
 test("a busy editor keeps the Telegram request queued", async t => {

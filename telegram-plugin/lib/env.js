@@ -154,6 +154,8 @@ export function loadConfig() {
     lane: env.BLUN_CODEX_LANE?.trim() || "",
     agentPrompt: env.BLUN_CODEX_AGENT_PROMPT?.trim() || "",
     menuManaged: Boolean(menu),
+    steerSenderIds: menu ? (process.env.BLUN_TELEGRAM_STEER_SENDER_IDS || "").split(",")
+      .map(value => value.trim()).filter(value => /^[1-9]\d*$/.test(value)) : [],
     botToken: menu ? (menu.chats.length ? menu.token : "") : env.BLUN_TELEGRAM_BOT_TOKEN?.trim() || env.TELEGRAM_BOT_TOKEN?.trim() || "",
     allowedUpdates: env.BLUN_TELEGRAM_ALLOWED_UPDATES?.trim() || "",
     allowedChatId: allowedChatIds[0] || "",

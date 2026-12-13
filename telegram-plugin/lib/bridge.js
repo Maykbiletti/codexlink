@@ -303,6 +303,7 @@ async function captureInboundForMnemo(config, inbound, path) {
 }
 
 function pendingReplyKey(entry) {
+  if (entry.clientUserMessageId) return JSON.stringify([entry.threadId, entry.turnId, entry.clientUserMessageId]);
   return entry.turnId || `${entry.threadId || ""}:${entry.chatId}:${entry.messageId}`;
 }
 
@@ -3922,7 +3923,12 @@ export async function injectNext(threadId, options = {}) {
       }
     }
   }
-  if (useRuntimeTurnQueue && !bypassDeferredGate) {
+  const steerActiveTurn = config.menuManaged && !next.relay && !next.catchupForMessageId &&
+    config.allowedChatIds.includes(String(next.chatId)) &&
+    config.steerSenderIds.includes(String(next.userId)) &&
+    (next.chatType === "private" ? String(next.userId) === String(next.chatId) :
+      ["group", "supergroup"].includes(next.chatType) && String(next.chatId).startsWith("-"));
+  if (useRuntimeTurnQueue && !bypassDeferredGate && !steerActiveTurn) {
     appendLog(config.paths.activityFile, `RUNTIME_TURN_QUEUE chat=${next.chatId} message=${next.messageId} intent=${next.intent || "-"} relevance=${next.relevance || "-"}`);
     const activeTurnId = await resolveRuntimeActiveTurnId(config, resolvedThreadId);
     if (activeTurnId) {
@@ -3997,7 +4003,7 @@ export async function injectNext(threadId, options = {}) {
   }
   saveStateForConfig(config, state);
   appendLog(config.paths.activityFile, `INJECT_START thread=${resolvedThreadId} message=${next.messageId}`);
-  let result = await injectIntoThread(config, next, resolvedThreadId);
+  let result = await injectIntoThread(config, next, resolvedThreadId, { steerActiveTurn });
   const injectErrorText = `${result.responseText || ""}\n${result.stderr || ""}`;
   if (!config.menuManaged && useAppServer && !result.ok && /thread\s+not\s+found/i.test(injectErrorText)) {
     appendLog(config.paths.activityFile, `INJECT_THREAD_NOT_FOUND_RETRY old_thread=${resolvedThreadId} message=${next.messageId}`);
@@ -4209,7 +4215,7 @@ export async function relayRepliesOnce() {
       shouldSendFallbackProgress(config, entry, entry.sessionPath);
     if ((config.menuManaged || entry.clientUserMessageId) &&
         (signals.final || signals.complete?.message || maySendProgress || maySendFallback)) {
-      const origin = await telegramTurnOrigin(config.appServerWsUrl, entry);
+      const origin = await telegramTurnOrigin(config.appServerWsUrl, entry, state.pendingReplies);
       if (origin === "wait") continue;
       if (origin !== "verified") {
         entry.status = "error";
